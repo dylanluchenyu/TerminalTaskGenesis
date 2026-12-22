@@ -21,27 +21,45 @@ For any other blocker return only {missing}. All descriptions and scripts are st
 
 
 SEARCH = prompt(
-    "Research Agent. Find a concrete workflow worth investigating.",
-    "Topic, supported documentation sites, retired proposals and retry feedback.",
-    "Select 2-5 English search terms about the goal or symptom. Change focus after a failed search.",
-    "No benchmark names, guessed search results or unsupported hosts.",
-    'Return {"query":"terms","documentation":"HTTPS manual URL"}. Omit documentation if unsure.',
+    "Research Agent. Find evidence for a real task someone would perform in a terminal.",
+    "A topic, allowed documentation hosts in sites, retired proposals and retry feedback.",
+    """Choose one concrete operation and a symptom or constraint that matters to its user.
+Return one query of 2-5 English terms that works on both GitHub Issues and Stack Overflow.
+Use vocabulary an operator would use in a report, including a relevant tool or file format
+when known. For example, a query about unreliable log counts could be "log rotation duplicate records".
+If feedback identifies a gap, search for the missing evidence or a different workflow.""",
+    """Avoid retired ideas, benchmark names, task banks and searches for ready-made solutions.
+Include an HTTPS manual page only if you know its exact URL on a host in sites. Never guess a URL.""",
+    'Return {"query":"search terms","documentation":"HTTPS manual URL"}. Omit documentation if unsure.',
 )
 
 SELECT = prompt(
-    "Research Agent. Derive a fresh reproducible task from documented behavior.",
-    "Topic, retrieved source records, retired ideas and feedback. Use only these source IDs.",
-    """Extract the real goal, symptoms and constraints. Cite short literal excerpts.
-Separate documented facts in materials from the new scenario, data and provisional rubric.
-Flag missing decision criteria. Never claim a proposed numerical limit is an observed fact.
-Consider two approaches and a likely near miss. List unresolved assumptions in questions.""",
-    """Use two sites for web research. Local input may have a single source. Never copy a task,
-patch or solution, assume it transfers, or present a design choice as a documented fact.""",
-    """Return {"task_idea":"new scenario and objective",
-"materials":[{"id":"S1","quote":"literal excerpt of at most 24 words","fact":"documented behavior"}],
-"initial_rubric":{"R1":{"criterion":"proposed observable outcome","sources":["S1"]}},
-"questions":["unresolved point"]}. Each rule must cite selected material.""",
-    '{"infeasible":"missing fact or reason"}',
+    "Research Agent. Propose one original, reproducible terminal task grounded in the supplied sources.",
+    "Topic, source records with id, site, url and text, retired proposals and retry feedback.",
+    """1. Identify the user's goal, the observed problem and the conditions that trigger it.
+Prefer technical documentation for expected behavior. Treat a report as evidence of a symptom.
+Keep only relevant records. Explain in each fact exactly what its quote supports.
+2. Design a fresh offline scenario around a supported behavior. In task_idea, describe the
+starting files or state, what the user needs done, and the observable result. Change the data
+or constraints in a way that requires real work in the terminal. Make clear what you invented.
+3. Draft one initial_rubric entry per observable outcome. Cite the selected records that motivate
+it. Check whether two different valid methods could pass and a plausible near miss would fail.
+For example, when retries cause duplicate counts, count each event once while preserving distinct
+events with identical text. Leave the choice of data structure open.
+4. Put unresolved design decisions for Planning in questions. Use [] if none remain. If the
+evidence cannot support the central premise, return infeasible and identify the missing fact.""",
+    """For web results, select relevant evidence from at least two distinct site values. A single
+local source is sufficient. Use each selected ID once in materials. Copy each quote verbatim
+from its text, at most 24 words. Do not pad the source list with unrelated records.
+Avoid retired ideas. Never copy an existing task, patch or solution or assume a fix transfers.
+Keep proposed choices out of source facts. Leave final thresholds, test code and solutions
+to later stages. Do not require a method unless the task itself requires it.""",
+    """Return {"task_idea":"new scenario, initial state, objective and deliverable",
+"materials":[{"id":"S1","quote":"short literal excerpt","fact":"supported claim"}],
+"initial_rubric":{"R1":{"criterion":"observable outcome","sources":["S1"]}},
+"questions":[]}. Include at least one rule. Every rule must cite one or more IDs in materials.
+Use the actual source IDs. Add records and rules as needed. Each question is a string.""",
+    '{"infeasible":"specific evidence gap or reason no viable task can be proposed"}',
 )
 
 PLAN = prompt(
