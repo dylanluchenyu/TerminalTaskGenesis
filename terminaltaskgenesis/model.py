@@ -32,7 +32,7 @@ class Model:
             "Create original tasks and examples. Do not reproduce existing benchmark tasks, "
             "public solutions or patches. Use only the supplied evidence.\n" + prompt
         )
-        model = self.auditor if role in {"audit", "cases"} else self.name
+        model = self.auditor if role == "cases" else self.name
         if role == "solution_judge":
             model = self.judge_models[inputs["judge_id"] - 1]
         body = {

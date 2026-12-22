@@ -57,10 +57,15 @@ class Docker:
                 raise RuntimeError(result.output)
             return iid.read_text().strip()
 
-    def execute(self, image, script, *, capture=None, outputs=(), submission=None):
+    def execute(self, image, script, *, capture=None, outputs=(), submission=None, experiment=None):
         name = "terminaltaskgenesis-" + uuid4().hex
+        # A judge sees the public image and an isolated copy of the submitted files.
+        # Keeping them separate preserves both missing files and the original inputs.
+        location = f"/{name}"
+        options = ["--env", f"SUBMISSION={location}"] if experiment is not None else []
         self.cli(
             "create",
+            *options,
             "--name",
             name,
             "--network=none",
@@ -78,7 +83,15 @@ class Docker:
         try:
             if submission is not None:
                 self.cli("cp", str(submission.resolve()) + "/.", name + ":/app/")
-            result = self.cli("start", "-a", name, check=False, timeout=90 if submission is not None else 600)
+            if experiment is not None:
+                self.cli("cp", str(experiment.resolve()), name + ":" + location)
+            result = self.cli(
+                "start",
+                "-a",
+                name,
+                check=False,
+                timeout=90 if submission is not None or experiment is not None else 600,
+            )
             result.code = int(self.cli("inspect", "--format", "{{.State.ExitCode}}", name).output)
             if capture is not None:
                 capture.mkdir(parents=True)

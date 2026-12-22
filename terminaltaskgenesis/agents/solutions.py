@@ -2,7 +2,6 @@
 
 from .. import runtime
 from ..core import FAIL, UNKNOWN, Problem, Submission, digest, nonempty, require, save
-from .evidence import collect, require_resolved
 from .prompts import CASES, SOLVE
 from .voting import review
 
@@ -39,26 +38,12 @@ def execute_script(ctx, name, script, image=None):
     return result, destination
 
 
-def label(ctx, name, script, result, folder, role, **details):
-    observations = collect(ctx, folder, name)
-    expected = {k: v["status"] for k, v in observations.items()}
-    candidate = Submission(
-        name,
-        script,
-        folder,
-        expected,
-        digest(folder),
-        result.code,
-        role,
-        observations=observations,
-        **details,
+def label(ctx, name, script, result, folder, role, image=None, **details):
+    candidate = Submission(name, script, folder, {}, digest(folder), result.code, role, **details)
+    candidate.vote = review(ctx, candidate, result, public(ctx), image or ctx.image)
+    candidate.expected = (
+        dict.fromkeys(ctx.rules, UNKNOWN) if candidate.vote["questions"] else dict(candidate.vote["rules"])
     )
-    # Controls and clean replays only remeasure the previously agreed contract.
-    if role not in ("nop", "replay") and UNKNOWN not in expected.values():
-        candidate.vote = review(ctx, candidate, result, public(ctx))
-        candidate.expected = dict(candidate.vote["rules"])
-        for rule in candidate.vote["disputed"]:
-            candidate.expected[rule] = UNKNOWN
     save(folder.parent / "submission.json", candidate.evidence())
     ctx.event(
         "submission",
@@ -66,11 +51,13 @@ def label(ctx, name, script, result, folder, role, **details):
         role=role,
         **details,
         expected=candidate.expected,
-        observations=observations,
         exit_code=result.code,
         artifacts=str(folder.relative_to(ctx.root)),
     )
-    require_resolved(ctx, candidate)
+    if candidate.vote.get("questions"):
+        raise Problem(
+            "planning", f"Clarify the public instruction for {name}: " + " ".join(candidate.vote["questions"])
+        )
     if candidate.vote.get("status") == UNKNOWN:
         disputed = candidate.vote["disputed"]
         reason = f"unresolved rules {disputed}" if disputed else "no consistent whole-submission majority"
@@ -86,16 +73,13 @@ def execute_edits(ctx, parent, split, image):
         CASES,
         **public(ctx),
         parent=parent.script,
-        criteria=ctx.criteria,
-        boundaries={key: item["boundary"] for key, item in ctx.rubric.items()} if split == "dev" else None,
         split=split,
         round=ctx.attempt,
-        feedback=ctx.repair_reason if split == "dev" else None,
     )["cases"]
     require(
         isinstance(edits, dict) and set(edits) == set(ctx.rules),
         "solutions",
-        "Missing cases for a rubric rule",
+        "Missing cases for a public requirement",
     )
     executed = []
     for rule in ctx.rules:
@@ -127,6 +111,7 @@ def generate_cases(ctx, split, image=None):
             result,
             folder,
             role,
+            image=image,
             split=split,
             parent=parent.name,
             rule=rule,
@@ -252,7 +237,7 @@ class SolutionAgents:
             require(
                 FAIL in nop.expected.values(),
                 "planning",
-                "The starting state already satisfies all audited requirements",
+                "The starting state already satisfies all public requirements",
             )
             ctx.candidates.append(nop)
         ctx.candidates = [c for c in ctx.candidates if c.role not in CASE_ROLES]

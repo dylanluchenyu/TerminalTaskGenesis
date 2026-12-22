@@ -3,27 +3,78 @@
 from concurrent.futures import ThreadPoolExecutor
 
 from ..core import FAIL, PASS, UNKNOWN, nonempty, verdict
+from .evidence import experiment, supported_status
 from .prompts import SOLUTION_JUDGES
 
+MAX_ROUNDS = 3
 
-def ballot(ctx, judge_id, inputs):
+
+def ballot(ctx, judge_id, candidate, image, inputs):
     model_names = getattr(ctx.model, "judge_models", (None,) * 3)
-    account = dict(judge_id=judge_id, model=model_names[judge_id - 1])
+    experiments = []
+    account = dict(judge_id=judge_id, model=model_names[judge_id - 1], experiments=experiments)
+    unknown = dict.fromkeys(ctx.rules, UNKNOWN)
     try:
-        answer = ctx.ask("solution_judge", SOLUTION_JUDGES[judge_id - 1], judge_id=judge_id, **inputs)
+        for remaining in range(MAX_ROUNDS, -1, -1):
+            answer = ctx.ask(
+                "solution_judge",
+                SOLUTION_JUDGES[judge_id - 1],
+                judge_id=judge_id,
+                remaining=remaining,
+                experiments=list(experiments),
+                **inputs,
+            )
+            if nonempty(answer.get("needs_planning")):
+                return dict(
+                    **account, labels=unknown, status=UNKNOWN, needs_planning=answer["needs_planning"]
+                )
+            if "run" not in answer:
+                break
+            requests = answer["run"]
+            if not remaining or "rules" in answer:
+                raise ValueError("Expected a separate final vote within the experiment budget")
+            if (
+                not isinstance(requests, dict)
+                or not requests
+                or not requests.keys() <= ctx.requirements.keys()
+            ):
+                raise ValueError("A run must name public requirement IDs")
+            for key, request in requests.items():
+                record = experiment(ctx, image, candidate, judge_id, len(experiments) + 1, key, request)
+                experiments.append(record)
+
         rules = answer["rules"]
         if not isinstance(rules, dict) or set(rules) != set(ctx.rules):
             raise ValueError("Expected one vote per public rule")
-        labels, reasons = {}, {}
+        labels, reasons, evidence, claims = {}, {}, {}, {}
         for key in ctx.rules:
-            label, reason = rules[key]["status"], rules[key]["reason"]
-            if label not in (PASS, FAIL, UNKNOWN) or not nonempty(reason):
+            vote = rules[key]
+            claim, reason = vote["status"], vote["reason"]
+            if claim not in (PASS, FAIL, UNKNOWN) or not nonempty(reason):
                 raise ValueError(f"Invalid vote for {key}")
-            labels[key], reasons[key] = label, reason
-        return dict(**account, labels=labels, reasons=reasons, status=verdict(labels))
+            claims[key], reasons[key] = claim, reason
+            labels[key] = UNKNOWN
+            if claim == UNKNOWN:
+                continue
+            index = vote.get("experiment")
+            if type(index) is not int or not 1 <= index <= len(experiments):
+                raise ValueError(f"Missing experiment for {key}")
+            record = experiments[index - 1]
+            if record["rule"] != key:
+                raise ValueError(f"Wrong experiment for {key}")
+            evidence[key] = index
+            if claim == supported_status(ctx.requirements[key], record):
+                labels[key] = claim
+        return dict(
+            **account,
+            claims=claims,
+            labels=labels,
+            reasons=reasons,
+            evidence=evidence,
+            status=verdict(labels),
+        )
     except (LookupError, ValueError, TypeError, RuntimeError, OSError) as exc:
-        # An unavailable judge cannot reduce the threshold for the other two.
-        return dict(**account, labels=dict.fromkeys(ctx.rules, UNKNOWN), status=UNKNOWN, error=str(exc))
+        return dict(**account, labels=unknown, status=UNKNOWN, error=str(exc))
 
 
 def majority(votes):
@@ -33,13 +84,18 @@ def majority(votes):
     return UNKNOWN
 
 
-def tally(ballots, measured):
+def tally(ballots, rules):
     """Require both a per-rule majority and a majority for the same overall verdict."""
-    winners = {k: majority([b["labels"][k] for b in ballots]) for k in measured}
+    winners = {k: majority([b["labels"][k] for b in ballots]) for k in rules}
     overall = majority([b["status"] for b in ballots])
-    disputed = [k for k in measured if winners[k] == UNKNOWN or winners[k] != measured[k]]
+    disputed = [k for k in rules if winners[k] == UNKNOWN]
     status = overall if not disputed and overall == verdict(winners) else UNKNOWN
-    return dict(ballots=ballots, rules=winners, overall=overall, disputed=disputed, status=status)
+    questions = [b["needs_planning"] for b in ballots if "needs_planning" in b]
+    if questions:
+        status = UNKNOWN
+    return dict(
+        ballots=ballots, rules=winners, overall=overall, disputed=disputed, status=status, questions=questions
+    )
 
 
 def artifact_inventory(candidate):
@@ -59,35 +115,18 @@ def artifact_inventory(candidate):
     return files
 
 
-def review(ctx, candidate, result, public):
+def review(ctx, candidate, result, public, image):
     # Never expose candidate names, lineage, intent, trusted labels or verdicts of other judges.
-    readings = {}
-    for key, record in candidate.observations.items():
-        readings[key] = {
-            field: record.get(field)
-            for field in (
-                "artifact",
-                "observable",
-                "observed",
-                "repeat",
-                "operator",
-                "reference",
-                "tolerance",
-            )
-        }
-        readings[key]["present"] = (candidate.artifacts / record["artifact"]).exists()
     inputs = dict(
         **public,
-        criteria=ctx.criteria,
-        observations=readings,
         script=candidate.script,
         exit_code=result.code,
         output=result.output,
         artifacts=artifact_inventory(candidate),
     )
     with ThreadPoolExecutor(max_workers=3) as pool:
-        futures = [pool.submit(ballot, ctx, i, inputs) for i in (1, 2, 3)]
+        futures = [pool.submit(ballot, ctx, i, candidate, image, inputs) for i in (1, 2, 3)]
         ballots = [future.result() for future in futures]
-    vote = tally(ballots, candidate.expected)
+    vote = tally(ballots, ctx.rules)
     ctx.event("vote", name=candidate.name, **vote)
     return vote

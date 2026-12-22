@@ -1,5 +1,6 @@
 """Define the public contract before creating any workspace files."""
 
+import json
 import math
 import re
 
@@ -12,13 +13,13 @@ def number(value):
 
 
 def validate_measurement(key, entry, outputs):
-    op = entry["operator"]
+    op = entry.get("operator")
     ref = entry.get("reference")
     tol = entry.get("tolerance", 0)
     require(
-        entry["artifact"] in outputs and nonempty(entry["observable"]) and nonempty(entry["violation"]),
+        entry.get("artifact") in outputs,
         "planning",
-        f"{key} needs a declared artifact, observable and violation",
+        f"{key} needs a declared artifact",
     )
     require(
         op in ("eq", "le", "ge")
@@ -32,6 +33,19 @@ def validate_measurement(key, entry, outputs):
         "planning",
         f"Unjustified tolerance for {key}",
     )
+
+
+def public_condition(rule):
+    op = {"eq": "=", "ge": ">=", "le": "<="}[rule["operator"]]
+    target = (
+        json.dumps(rule["reference"], ensure_ascii=False)
+        if "reference" in rule
+        else "the result derived from the starting materials"
+    )
+    condition = f"{rule['text']} (artifact `{rule['artifact']}`, {op} {target}"
+    if "tolerance" in rule:
+        condition += f", absolute tolerance {rule['tolerance']}"
+    return condition + ")"
 
 
 class PlanningAgent:
@@ -48,6 +62,15 @@ class PlanningAgent:
         rubric = plan["refined_rubric"]
         initial = ctx.idea["initial_rubric"]
         require(isinstance(rubric, dict) and rubric, "planning", "Missing refined rubric")
+        requirements = spec.get("requirements")
+        require(isinstance(requirements, dict) and requirements, "planning", "Missing public requirements")
+        for key, rule in requirements.items():
+            require(
+                re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", key) and nonempty(rule.get("text")),
+                "planning",
+                f"Missing public condition for {key}",
+            )
+            validate_measurement(key, rule, spec["artifacts"])
         used = set()
         for key, entry in rubric.items():
             parents = entry["from"]
@@ -56,11 +79,13 @@ class PlanningAgent:
                 and isinstance(parents, list)
                 and parents
                 and set(parents) <= initial.keys()
-                and all(nonempty(entry[field]) for field in ("criterion", "check", "boundary")),
+                and all(
+                    nonempty(entry[field])
+                    for field in ("criterion", "check", "boundary", "observable", "violation")
+                ),
                 "planning",
                 f"Rule {key} needs initial rubric IDs, a public condition, a check and a boundary",
             )
-            validate_measurement(key, entry, spec["artifacts"])
             used.update(parents)
         dropped = plan.get("dropped", {})
         require(
@@ -86,8 +111,9 @@ class PlanningAgent:
         paths = set(inputs) | set(outputs)
         for name in paths:
             relative(name)
-        explicit = re.findall(r"/app/([\w./-]+)", spec["instruction"])
-        explicit.extend(re.findall(r"`([\w./-]+/[\w.-]+)`", spec["instruction"]))
+        description = "\n".join([spec["instruction"]] + [r["text"] for r in requirements.values()])
+        explicit = re.findall(r"/app/([\w./-]+)", description)
+        explicit.extend(re.findall(r"`([\w./-]+/[\w.-]+)`", description))
         for path in explicit:
             path = path.removeprefix("/app/").removeprefix("./").rstrip("./")
             require(
@@ -98,14 +124,25 @@ class PlanningAgent:
                 f"Unprovided path /app/{path}",
             )
         ctx.plan = plan
+        ctx.final_rubric = {}
         lines = [spec["instruction"], "\nWork in /app. All listed paths are relative to this directory."]
         for title, entries in [
             ("Starting materials", inputs),
             ("Deliverables", outputs),
-            ("Acceptance criteria", ctx.criteria),
+            (
+                "Public requirements (all must hold)",
+                {key: public_condition(r) for key, r in requirements.items()},
+            ),
         ]:
             if entries:
                 lines += ["\n## " + title, ""] + [f"- {k} — {v}" for k, v in entries.items()]
         ctx.instruction = "\n".join(lines) + "\n"
         (ctx.folder / "instruction.md").write_text(ctx.instruction)
-        ctx.event("contract", files=list(inputs), artifacts=outputs, refined_rubric=rubric, dropped=dropped)
+        ctx.event(
+            "contract",
+            files=list(inputs),
+            artifacts=outputs,
+            requirements=requirements,
+            draft=rubric,
+            dropped=dropped,
+        )

@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from unittest.mock import patch
 
 from test_evidence import Bound
 from test_pipeline import FixtureRuntime
@@ -13,6 +14,7 @@ from terminaltaskgenesis.agents.voting import tally
 from terminaltaskgenesis.core import FAIL, PASS, UNKNOWN, verdict
 from terminaltaskgenesis.model import Model
 from terminaltaskgenesis.pipeline import Pipeline
+from terminaltaskgenesis.runtime import Docker, Result
 
 
 class VotingTests(unittest.TestCase):
@@ -24,10 +26,12 @@ class VotingTests(unittest.TestCase):
         self.source.write_text("Review the daily queue")
         self.author = Bound()
 
-    def generate(self, reviewer, until=None):
+    def generate(self, reviewer, until=None, on_run=None):
         def model(role, prompt, inputs):
             answer = self.author(role, prompt, inputs)
-            if role == "solution_judge":
+            if role == "solution_judge" and "run" in answer and on_run:
+                return on_run(inputs, answer)
+            if role == "solution_judge" and "rules" in answer:
                 return reviewer(inputs, answer)
             return answer
 
@@ -53,8 +57,11 @@ class VotingTests(unittest.TestCase):
         events = [json.loads(line) for line in (self.ctx.root / "trajectory.jsonl").read_text().splitlines()]
         self.assertEqual(events, self.ctx.history)
         votes = [e for e in events if e["action"] == "vote"]
-        self.assertEqual(len(votes), 2 + 3 + 3)
-        self.assertEqual([e["status"] for e in votes], [PASS, PASS, FAIL, PASS, FAIL, FAIL, PASS, FAIL])
+        self.assertEqual(len(votes), 2 + 1 + 3 + 3 + 3)
+        self.assertEqual(
+            [e["status"] for e in votes],
+            [PASS, PASS, FAIL, FAIL, PASS, FAIL, PASS, PASS, FAIL, FAIL, PASS, FAIL],
+        )
         for vote in votes:
             self.assertEqual([b["judge_id"] for b in vote["ballots"]], [1, 2, 3])
             self.assertEqual(sum(b["status"] == vote["status"] for b in vote["ballots"]), 2)
@@ -68,9 +75,10 @@ class VotingTests(unittest.TestCase):
         self.assertLess(max(e["seq"] for e in actions if e["label"].startswith("trial-")), votes[0]["seq"])
         create = next(e["seq"] for e in events if e.get("role") == "cases" and e["action"] == "request")
         self.assertLess(votes[1]["seq"], create)
-        self.assertLess(max(e["seq"] for e in actions if e["label"].startswith("dev-")), votes[2]["seq"])
+        first_edit = next(v["seq"] for v in votes if v["name"].startswith("dev-"))
+        self.assertLess(max(e["seq"] for e in actions if e["label"].startswith("dev-")), first_edit)
         requests = [i for k, i in self.author.calls if k == "solution_judge"]
-        self.assertEqual(len(requests), 24)
+        self.assertEqual(len(requests), 72)
         self.assertEqual(requests[0]["artifacts"]["delay.txt"]["preview"], "10\n")
         self.assertEqual(len({p for k, p in self.author.prompts if k == "solution_judge"}), 3)
         for request in requests:
@@ -78,26 +86,113 @@ class VotingTests(unittest.TestCase):
                 set(request),
                 {
                     "instruction",
-                    "criteria",
                     "files",
                     "dependencies",
                     "base_image",
                     "judge_id",
-                    "observations",
+                    "experiments",
+                    "remaining",
                     "script",
                     "artifacts",
                     "exit_code",
                     "output",
                 },
             )
-            self.assertNotIn("status", request["observations"]["delay"])
-            self.assertNotIn("reason", request["observations"]["delay"])
+            for record in request["experiments"]:
+                self.assertIn(f"# judge {request['judge_id']}", record["script"])
+                self.assertNotIn("status", record)
+                self.assertNotIn("reason", record)
             self.assertNotIn("Private method", json.dumps(request))
         repair = next(i for k, i in self.author.calls if k == "refinement")
         self.assertEqual(set(repair["correct"]), {"trial-0-1", "trial-0-2", "dev-0-boundary_pass-delay"})
-        self.assertEqual(set(repair["incorrect"]), {"dev-0-mutation-delay", "dev-0-boundary_fail-delay"})
+        self.assertEqual(
+            set(repair["incorrect"]), {"nop", "dev-0-mutation-delay", "dev-0-boundary_fail-delay"}
+        )
         self.assertNotIn("held-", json.dumps(repair))
         self.assertEqual(self.ctx.holdout[0].parent, "trial-0-2")
+
+    def test_docker_copies_submission_outside_pristine_workspace(self):
+        docker = Docker()
+        with patch.object(docker, "cli", return_value=Result(0, "0")) as cli:
+            docker.execute("public-image", 'cat "$SUBMISSION/file"', experiment=self.root)
+        create, copy, start, inspect, cleanup = [c.args for c in cli.call_args_list]
+        name = create[create.index("--name") + 1]
+        self.assertIn("--network=none", create)
+        self.assertIn("--workdir=/app", create)
+        self.assertIn(f"SUBMISSION=/{name}", create)
+        self.assertIn("public-image", create)
+        self.assertEqual(copy, ("cp", str(self.root.resolve()), f"{name}:/{name}"))
+        self.assertEqual(start, ("start", "-a", name))
+        self.assertEqual(inspect[-1], name)
+        self.assertEqual(cleanup, ("rm", "-fv", name))
+
+    def test_experiments_see_private_copies_and_only_their_own_results(self):
+        def design(inputs, answer):
+            probes = ['cat "$1"', "awk '{print $1}' \"$1\"", 'sed -n 1p "$1"']
+            script = probes[inputs["judge_id"] - 1]
+            # The write is confined to this experiment and must not affect any repeat or grading.
+            return {"run": {"delay": {"script": 'test -f "$1"\n' + script + '\necho 500 > "$1"'}}}
+
+        result = self.generate(lambda inputs, answer: answer, "solutions", on_run=design)
+        self.assertEqual(result["result"], "draft", result)
+        candidate = self.ctx.candidates[0]
+        self.assertEqual((candidate.artifacts / "delay.txt").read_text(), "10\n")
+        records = [b["experiments"][0] for b in candidate.vote["ballots"]]
+        self.assertEqual(len({r["script"] for r in records}), 3)
+        for record in records:
+            self.assertEqual(record["probe"]["output"], "10")
+            self.assertEqual(record["probe"], record["repeat"])
+            self.assertNotEqual(record["control"]["exit_code"], 0)
+        for role, request in self.author.calls:
+            if role == "solution_judge" and request["experiments"]:
+                self.assertEqual(len(request["experiments"]), 1)
+                self.assertEqual(
+                    request["experiments"][0]["script"], records[request["judge_id"] - 1]["script"]
+                )
+
+    def test_unexecuted_and_invented_evidence_cannot_receive_votes(self):
+        def skip(inputs, answer):
+            if inputs["judge_id"] == 1:
+                return {"rules": {"delay": {"status": PASS, "reason": "looks fine", "experiment": 1}}}
+            return answer
+
+        def forge(inputs, answer):
+            if inputs["judge_id"] == 2:
+                answer["rules"]["delay"]["experiment"] = 99
+            return answer
+
+        result = self.generate(forge, on_run=skip)
+        self.assertEqual(result["history"][0]["target"], "solutions")
+        ballots = next(e["ballots"] for e in self.ctx.history if e["action"] == "vote")
+        self.assertEqual([b["status"] for b in ballots], [UNKNOWN, UNKNOWN, PASS])
+        self.assertEqual([len(b["experiments"]) for b in ballots], [0, 1, 1])
+
+    def test_tool_round_limit_stops_unfinished_judges(self):
+        def repeat(inputs, answer):
+            return {"run": {"delay": {"script": 'cat "$1"'}}}
+
+        result = self.generate(repeat)
+        self.assertEqual(result["history"][0]["target"], "solutions")
+        ballots = next(e["ballots"] for e in self.ctx.history if e["action"] == "vote")
+        for b in ballots:
+            self.assertEqual(len(b["experiments"]), 3)
+            self.assertIn("budget", b["error"])
+            self.assertEqual(b["status"], UNKNOWN)
+
+    def test_specification_question_is_not_outvoted(self):
+        question = "Does the limit apply to each job or their average?"
+
+        def clarify(inputs, answer):
+            return {"needs_planning": question} if inputs["judge_id"] == 3 else answer
+
+        result = self.generate(clarify)
+        self.assertEqual(result["history"][0]["target"], "planning")
+        self.assertIn(question, result["history"][0]["reason"])
+        vote = next(e for e in self.ctx.history if e["action"] == "vote")
+        self.assertEqual([b["status"] for b in vote["ballots"]], [PASS, PASS, UNKNOWN])
+        self.assertEqual(vote["status"], UNKNOWN)
+        self.assertEqual(vote["questions"], [question])
+        self.assertFalse(any(k in {"cases", "refinement"} for k, _ in self.author.calls))
 
     def test_no_majority_prevents_mutation(self):
         def divided(inputs, answer):
@@ -115,15 +210,17 @@ class VotingTests(unittest.TestCase):
 
     def test_majority_cannot_override_measured_violation(self):
         def bad_majority(inputs, answer):
-            if inputs["observations"]["delay"]["observed"] == "15" and inputs["judge_id"] != 3:
+            if inputs["experiments"][0]["probe"]["output"] == "15" and inputs["judge_id"] != 3:
                 answer["rules"]["delay"]["status"] = PASS
             return answer
 
         result = self.generate(bad_majority)
         self.assertEqual(result["history"][0]["target"], "solutions")
         record = json.loads((self.ctx.folder / "dev-0-mutation-delay/submission.json").read_text())
-        self.assertEqual(record["observations"]["delay"]["status"], FAIL)
-        self.assertEqual(record["vote"]["overall"], PASS)
+        ballots = record["vote"]["ballots"]
+        self.assertEqual([b["claims"]["delay"] for b in ballots], [PASS, PASS, FAIL])
+        self.assertEqual([b["labels"]["delay"] for b in ballots], [UNKNOWN, UNKNOWN, FAIL])
+        self.assertEqual(record["vote"]["overall"], UNKNOWN)
         self.assertEqual(record["status"], UNKNOWN)
         self.assertNotIn("refinement", [k for k, _ in self.author.calls])
 

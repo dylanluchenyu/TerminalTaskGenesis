@@ -42,13 +42,17 @@ class Validation:
             name = "reference" if i == 0 else f"alternative-{i}"
             script = (root / "solution/solve.sh").read_text() if i == 0 else c.script
             result, folder = execute_script(ctx, name, script, image)
-            rerun = label(ctx, name, script, result, folder, "replay", split="replay", parent=c.name)
+            rerun = label(
+                ctx, name, script, result, folder, "replay", image=image, split="replay", parent=c.name
+            )
             if result.code or not rerun.valid or rerun.outputs != c.outputs:
                 ctx.candidates.remove(c)
                 raise Problem("solutions", f"{c.name} did not reproduce on rebuild")
             replay.append(rerun)
         result, folder = execute_script(ctx, "nop-replay", ":", image)
-        nop = label(ctx, "nop-replay", ":", result, folder, "replay", split="replay", parent="nop")
+        nop = label(
+            ctx, "nop-replay", ":", result, folder, "replay", image=image, split="replay", parent="nop"
+        )
         require(result.code == 0, "environment", "Cannot replay the no-op")
         require(verdict(nop.expected) == FAIL, "planning", "Clean no-op already meets the task")
         if not ctx.holdout:

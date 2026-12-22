@@ -1,4 +1,4 @@
-"""Independently generate audit evidence and executable checks for the public contract."""
+"""Build the first executable verifier before any submission is generated."""
 
 import re
 import shutil
@@ -6,8 +6,7 @@ import subprocess
 
 from .. import runtime
 from ..core import Problem, Suite, nonempty, require, write_files
-from .evidence import calibrate
-from .prompts import AUDIT, WRITE
+from .prompts import WRITE
 
 
 def wrapper(rules):
@@ -41,10 +40,17 @@ printf '%s\n' "$reward" > "$logs/reward.txt"
 def compile_suite(ctx, spec, label):
     require(
         isinstance(spec["checks"], dict)
-        and set(spec["checks"]) == set(ctx.rules)
+        and spec["checks"]
+        and (
+            spec["checks"].keys() <= (ctx.requirements.keys() | ctx.draft.keys())
+            if label == "initial"
+            else set(spec["checks"]) == set(ctx.rules)
+        )
         and all(nonempty(s) for s in spec["checks"].values()),
         ctx.stage,
-        "Expected one nonempty script for every public criterion",
+        "Initial checks must use known IDs"
+        if label == "initial"
+        else "Expected one script per public requirement",
     )
     fixtures = spec.get("fixtures", {})
     require(
@@ -55,21 +61,11 @@ def compile_suite(ctx, spec, label):
     folder = ctx.folder / label
     write_files(folder / "checks", {name + ".sh": body for name, body in spec["checks"].items()})
     write_files(folder / "fixtures", fixtures)
-    if label == "audit":
-        refs = spec.get("references", {})
-        required = {k for k, rule in ctx.rubric.items() if "reference" not in rule}
-        require(
-            isinstance(refs, dict) and set(refs) == required and all(nonempty(v) for v in refs.values()),
-            "verifier",
-            "Provide a pristine calculation for each derived reference",
-        )
-        write_files(folder / "references", {k + ".sh": v for k, v in refs.items()})
     shutil.copytree(ctx.environment / "workspace", folder / "inputs")
     (folder / "Dockerfile").write_text(runtime.dockerfile(ctx.workspace, private=True))
     runner = folder / "test.sh"
-    if label != "audit":
-        runner.write_text(wrapper(ctx.rules))
-        runner.chmod(0o755)
+    runner.write_text(wrapper(spec["checks"]))
+    runner.chmod(0o755)
     return Suite(spec, runtime.build(ctx, folder, label), folder)
 
 
@@ -82,7 +78,7 @@ def grade(ctx, suite, artifact_dir, name, target="verifier"):
             "validation" if ctx.stage == "validation" else target, f"Could not run checks on {name}: {exc}"
         ) from exc
     results = {key: rc == "0" for key, rc in re.findall(r"^TTG_CHECK ([\w-]+) ([01])$", result.output, re.M)}
-    if result.code or set(results) != set(ctx.rules):
+    if result.code or set(results) != set(suite.files["checks"]):
         failed = re.search(r"^TTG_ERROR ([\w-]+) ", result.output, re.M)
         ctx.event(
             "checker_error",
@@ -99,42 +95,19 @@ def grade(ctx, suite, artifact_dir, name, target="verifier"):
 
 class InitialVerifier:
     def run(self, ctx):
-        common = dict(
-            instruction=ctx.instruction,
-            workspace={k: ctx.workspace[k] for k in ("files", "base_image", "install")},
-            criteria=ctx.criteria,
-        )
-        if ctx.audit is None:
-            measurements = {
-                key: {
-                    k: entry[k]
-                    for k in ("artifact", "observable", "operator", "reference", "tolerance")
-                    if k in entry
-                }
-                for key, entry in ctx.rubric.items()
-            }
-            problem = next(
-                (e for e in reversed(ctx.history) if e["action"] in ("evidence_error", "baseline")), None
-            )
-            if problem and problem["action"] == "evidence_error":
-                measurements_feedback = {k: problem[k] for k in ("kind", "pending", "rule") if k in problem}
-            else:
-                measurements_feedback = None
-            ctx.audit = compile_suite(
-                ctx,
-                ctx.ask("audit", AUDIT, **common, measurements=measurements, feedback=measurements_feedback),
-                "audit",
-            )
-            calibrate(ctx)
         spec = ctx.ask(
             "verifier",
             WRITE,
-            **common,
-            refined_rubric=ctx.rubric,
+            instruction=ctx.instruction,
+            workspace={k: ctx.workspace[k] for k in ("files", "base_image", "install")},
+            refined_rubric=ctx.draft,
             previous=ctx.initial.files if ctx.initial else None,
             regressions=[c.evidence() for c in ctx.regressions],
             feedback=ctx.repair_reason,
         )
         ctx.initial = compile_suite(ctx, spec, "initial")
         ctx.grader = ctx.initial
-        ctx.event("initial_verifier", rules=ctx.rules, path=str(ctx.initial.folder.relative_to(ctx.root)))
+        ctx.final_rubric = {}
+        ctx.event(
+            "initial_verifier", rules=list(spec["checks"]), path=str(ctx.initial.folder.relative_to(ctx.root))
+        )

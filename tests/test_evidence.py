@@ -28,7 +28,7 @@ class Bound(Author):
         self.solve = "wc -l < in/queue | awk '{print $1+7}' > delay.txt"
         self.other = "printf '%.2f\\n' 10 > delay.txt"
         self.wrong = "echo 14 > delay.txt"
-        self.audit = {"delay": 'cat "$1"'}
+        self.probes = {"delay": 'cat "$1"'}
         self.references = {}
         self.fixture = {}
         self.initial = {"delay": "test -f delay.txt && grep -Eq '^[0-9]+$' delay.txt"}
@@ -42,6 +42,9 @@ class Bound(Author):
     def __call__(self, role, prompt, inputs):
         data = super().__call__(role, prompt, inputs)
         if role == "planning":
+            data["task_specification"]["requirements"]["delay"].update(
+                operator="le", reference=10, tolerance=0.25, justification="Scheduler resolution is 250 ms"
+            )
             data["refined_rubric"]["delay"].update(
                 operator="le",
                 reference=10,
@@ -85,15 +88,15 @@ class MeasurementTests(unittest.TestCase):
                 "research",
                 "planning",
                 "environment",
-                "audit",
                 "verifier",
                 *["solution"] * 7,
-                *["solution_judge"] * 12,
+                *["solution_judge"] * 30,
                 "cases",
-                *["solution_judge"] * 9,
+                *["solution_judge"] * 18,
                 "refinement",
+                *["solution_judge"] * 18,
                 "cases",
-                *["solution_judge"] * 9,
+                *["solution_judge"] * 18,
                 "judge",
             ]
         )
@@ -103,7 +106,7 @@ class MeasurementTests(unittest.TestCase):
         def respond(req, timeout):
             role = next(roles)
             body = json.loads(req.data)
-            expected = "reader" if role in {"audit", "cases"} else "writer"
+            expected = "reader" if role == "cases" else "writer"
             system, task = body["messages"]
             self.assertEqual([system["role"], task["role"]], ["system", "user"])
             for section in (
@@ -138,7 +141,8 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual([after[n]["actual"]["delay"] for n in names], [True, True, False])
         self.assertEqual([after[n]["expected"]["delay"] for n in names], [PASS, PASS, FAIL])
         self.assertEqual(
-            [c.observations["delay"]["observed"] for c in self.ctx.candidates[:3]], ["10", "10.00", "14"]
+            [c.vote["ballots"][0]["experiments"][0]["probe"]["output"] for c in self.ctx.candidates[:3]],
+            ["10", "10.00", "14"],
         )
         revisions = [p for k, p in self.author.prompts if k == "refinement"]
         self.assertEqual(len(revisions), 1)
@@ -154,16 +158,17 @@ class MeasurementTests(unittest.TestCase):
         held = rows("validation.json")
         for role, value, decision in [("boundary_pass", "10.24", True), ("boundary_fail", "10.26", False)]:
             row = held[f"held-0-{role}-delay"]
-            record = json.loads((self.out / row["evidence"]).read_text())["observations"]["delay"]
-            self.assertEqual(record["observed"], value)
-            self.assertEqual(record["observed"], record["repeat"])
-            self.assertTrue((self.out / record["source"]).is_file())
+            record = json.loads((self.out / row["evidence"]).read_text())["vote"]["ballots"][0][
+                "experiments"
+            ][0]
+            self.assertEqual(record["probe"]["output"], value)
+            self.assertEqual(record["probe"], record["repeat"])
+            self.assertIn("cat", record["script"])
             self.assertEqual(row["actual"]["delay"], decision)
         repair_input = next(i for k, i in self.author.calls if k == "refinement")
         self.assertNotIn("10.24", json.dumps(repair_input))
         self.assertNotIn("10.26", json.dumps(repair_input))
-        audit = next(i for k, i in self.author.calls if k == "audit")
-        self.assertEqual(set(audit), {"instruction", "workspace", "criteria", "measurements", "feedback"})
+        self.assertNotIn("audit", [role for role, _ in self.author.calls])
         self.assertFalse(held["nop-replay"]["actual"]["delay"])
         self.assertEqual(held["nop-replay"]["expected"]["delay"], FAIL)
         self.assertEqual(held["nop"]["expected"]["delay"], FAIL)
@@ -183,45 +188,49 @@ class MeasurementTests(unittest.TestCase):
         self.assertTrue(self.ctx.candidates[-1].valid)
         self.assertEqual(self.author.revisions, 0)
 
+    def first_probe(self):
+        vote = next(e for e in self.ctx.history if e["action"] == "vote")
+        self.assertEqual(vote["status"], UNKNOWN)
+        return vote["ballots"][0]["experiments"][0]
+
     def test_boolean_agreement_without_measurement_cannot_authorize_acceptance(self):
-        self.author.audit = self.author.initial = {"delay": "exit 0"}
+        self.author.probes = self.author.initial = {"delay": "echo PASS"}
         result = self.generate()
         self.assertEqual(result["result"], "archived")
-        self.assertEqual(result["history"][0]["target"], "verifier")
-        record = next(e for e in self.ctx.history if e["action"] == "submission")
-        self.assertEqual(record["expected"]["delay"], UNKNOWN)
-        self.assertEqual(record["observations"]["delay"]["reason"], "missing observation")
+        self.assertEqual(result["history"][0]["target"], "solutions")
+        self.assertIn("missing observation", self.first_probe()["error"])
         self.assertFalse((self.out / "accepted").exists())
 
     def test_constant_self_report_rejected_by_empty_control(self):
-        self.author.audit = {"delay": "echo 10"}
+        self.author.probes = {"delay": "echo 10"}
         self.assertEqual(self.generate()["result"], "archived")
-        self.assertTrue(any(e.get("kind") == "unsupported" for e in self.ctx.history))
-        self.assertFalse(any(k == "solution" for k, _ in self.author.calls))
+        record = self.first_probe()
+        self.assertEqual(record["probe"], record["control"])
+        self.assertIn("without any submission", record["error"])
 
     def test_conflicting_measurements_are_unknown(self):
         class Conflict(FixtureRuntime):
-            count = 0
+            def __init__(self):
+                self.seen = set()
 
             def execute(self, image, script, **kwargs):
-                if Path(image).name == "audit" and (kwargs["submission"] / "delay.txt").exists():
-                    self.count += 1
-                    if self.count == 2:
-                        script = script.replace("value=$(sh ", "value=$(echo 11) # ")
+                if kwargs.get("experiment") is not None:
+                    if script in self.seen:
+                        script = script.replace('cat "$1"', "echo 11")
+                    self.seen.add(script)
                 return super().execute(image, script, **kwargs)
 
         result = self.generate(runtime=Conflict())
-        self.assertEqual(result["history"][0]["target"], "verifier")
-        record = next(e for e in self.ctx.history if e["action"] == "submission")["observations"]["delay"]
-        self.assertEqual((record["status"], record["reason"]), (UNKNOWN, "conflicting observations"))
-        self.assertNotEqual(record["observed"], record["repeat"])
+        self.assertEqual(result["history"][0]["target"], "solutions")
+        record = self.first_probe()
+        self.assertEqual(record["error"], "conflicting observations")
+        self.assertNotEqual(record["probe"], record["repeat"])
 
     def test_crashing_measurement_is_not_a_failed_assertion(self):
-        self.author.audit = {"delay": "exit 2"}
-        self.assertEqual(self.generate()["history"][0]["target"], "verifier")
-        event = next(e for e in self.ctx.history if e["action"] == "evidence_error")
-        self.assertEqual((event["kind"], event["exit_code"]), ("crash", 2))
-        self.assertFalse(any(e["action"] == "submission" for e in self.ctx.history))
+        self.author.probes = {"delay": "exit 2"}
+        self.assertEqual(self.generate()["history"][0]["target"], "solutions")
+        self.assertEqual(self.first_probe()["probe"]["exit_code"], 2)
+        self.assertFalse(any(k == "refinement" for k, _ in self.author.calls))
 
     def test_unknown_rule_is_excluded_from_mismatch_counts(self):
         self.assertEqual(verdict({"a": FAIL, "b": UNKNOWN}), FAIL)
@@ -236,26 +245,119 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(report["pending"], {"pending": ["b"]})
         self.assertEqual(report["false_negatives"], [])
 
-    def test_missing_measurement_retries_without_leaking_grades(self):
+    def test_judges_retry_a_failed_tool_call_without_leaking_grades(self):
         def answer(role, prompt, inputs):
             data = self.author(role, prompt, inputs)
-            if role == "audit" and not inputs["feedback"]:
-                data["checks"] = {"delay": "exit 3"}
+            if role == "solution_judge":
+                records = inputs["experiments"]
+                if not records:
+                    return {"run": {"delay": {"script": "echo missing-tool; exit 3"}}}
+                if len(records) == 1:
+                    self.assertEqual(records[0]["probe"]["exit_code"], 3)
+                    self.assertNotIn("verifier", inputs)
+                    self.assertNotIn("submissions", inputs)
+                    return {"run": {"delay": {"script": 'cat "$1"'}}}
+            return data
+
+        result = self.generate(answer)
+        self.assertEqual(result["result"], "accepted", result)
+        for ballot in self.ctx.candidates[0].vote["ballots"]:
+            self.assertEqual(ballot["evidence"], {"delay": 2})
+            self.assertEqual(ballot["experiments"][0]["probe"]["output"], "missing-tool")
+            self.assertEqual(ballot["experiments"][1]["probe"]["output"], "10")
+
+    def test_private_threshold_cannot_influence_votes_even_when_all_grades_agree(self):
+        self.author.initial = self.author.checks
+
+        def answer(role, prompt, inputs):
+            data = self.author(role, prompt, inputs)
+            if role == "planning":
+                data["refined_rubric"]["delay"].update(
+                    reference=9.75, criterion="Private-only limit", boundary="Private-only cases"
+                )
+            return data
+
+        result = self.generate(answer)
+        self.assertEqual(result["result"], "accepted", result)
+        folder = self.ctx.folder
+        for role, inputs in self.author.calls:
+            if role in {"solution", "cases", "solution_judge"}:
+                self.assertNotIn("Private-only", json.dumps(inputs))
+                self.assertNotIn("9.75", json.dumps(inputs))
+                self.assertIn("<= 10, absolute tolerance 0.25", inputs["instruction"])
+        before = json.loads((folder / "before.json").read_text())
+        self.assertFalse(before["discrepancies"])
+        self.assertEqual(before["contract_gaps"]["changed_terms"]["delay"], ["criterion", "reference"])
+        self.assertEqual(self.ctx.draft["delay"]["reference"], 9.75)
+        self.assertEqual(self.ctx.requirements["delay"]["reference"], 10)
+        change = json.loads((folder / "revision.json").read_text())
+        self.assertFalse(change["diff"])
+        self.assertEqual(change["rubric_diff"]["delay"]["before"]["reference"], 9.75)
+        final = json.loads((folder / "rubric.json").read_text())
+        self.assertEqual(final["delay"]["reference"], 10)
+        self.assertEqual(final["delay"]["tolerance"], 0.25)
+        self.assertIn(final["delay"]["check"], (self.out / "accepted/README.md").read_text())
+        self.assertEqual(next(i for k, i in self.author.calls if k == "judge")["rubric"], final)
+
+    def test_refinement_cannot_change_public_terms(self):
+        def answer(role, prompt, inputs):
+            data = self.author(role, prompt, inputs)
+            if role == "refinement":
+                data["rubric_updates"]["delay"]["tolerance"] = 1
+            return data
+
+        result = self.generate(answer)
+        self.assertEqual(result["history"][0]["target"], "refinement")
+        self.assertIn("Only private", result["history"][0]["reason"])
+        self.assertEqual(self.ctx.requirements["delay"]["tolerance"], 0.25)
+        self.assertFalse((self.out / "accepted").exists())
+
+    def test_missing_public_bound_is_not_inferred_from_private_draft(self):
+        def answer(role, prompt, inputs):
+            data = self.author(role, prompt, inputs)
+            if role == "planning":
+                del data["task_specification"]["requirements"]["delay"]["reference"]
+            return data
+
+        result = self.generate(answer)
+        self.assertEqual(result["history"][0]["target"], "planning")
+        self.assertIn("reference", result["history"][0]["reason"])
+        self.assertFalse(any(role in {"verifier", "solution"} for role, _ in self.author.calls))
+
+    def test_solver_can_report_ambiguous_aggregation(self):
+        def answer(role, prompt, inputs):
+            if role == "solution":
+                return {"needs_planning": "Is compliance required on every input or on average?"}
+            return self.author(role, prompt, inputs)
+
+        result = self.generate(answer)
+        self.assertEqual(result["history"][0]["target"], "planning")
+        self.assertIn("every input", result["history"][0]["reason"])
+        self.assertFalse(self.ctx.candidates)
+
+    def test_ambiguous_scope_returns_to_planning_before_trials(self):
+        question = "Which input sizes are covered by the time limit?"
+
+        def answer(role, prompt, inputs):
+            if role == "verifier" and self.ctx.attempt == 0:
+                return {"needs_planning": question}
+            data = self.author(role, prompt, inputs)
+            if role == "planning" and self.ctx.attempt:
+                self.assertEqual(inputs["feedback"], question)
+                data["task_specification"]["instruction"] += " Use only the supplied queue."
             return data
 
         result = self.generate(answer, retries=1)
+        self.assertEqual(result["history"][0]["target"], "planning")
         self.assertEqual(result["result"], "accepted", result)
-        self.assertEqual(result["history"][0]["rules"], ["delay"])
-        retry = [i for role, i in self.author.calls if role == "audit"][-1]
-        self.assertEqual(retry["feedback"], {"kind": "unknown", "pending": {"delay": "missing observation"}})
-        self.assertNotIn("verifier", retry)
-        self.assertNotIn("submissions", retry)
+        self.assertFalse(any(e.get("role") == "solution" and e["attempt"] == 0 for e in self.ctx.history))
+        self.assertIn("only the supplied queue", self.ctx.instruction)
 
     def test_unjustified_tolerance_stops_before_attempts(self):
         def answer(role, prompt, inputs):
             data = self.author(role, prompt, inputs)
             if role == "planning":
-                del data["refined_rubric"]["delay"]["justification"]
+                del data["task_specification"]["requirements"]["delay"]["justification"]
             return data
 
         self.assertEqual(self.generate(answer)["history"][0]["target"], "planning")

@@ -2,9 +2,8 @@
 
 from difflib import unified_diff
 
-from ..core import FAIL, PASS, UNKNOWN, digest, nonempty, require, save, verdict
+from ..core import FAIL, PASS, UNKNOWN, Problem, digest, nonempty, require, save, verdict
 from ..task import freeze
-from .evidence import evidence_error
 from .initial_verifier import compile_suite, grade
 from .prompts import repair
 
@@ -15,14 +14,14 @@ def compare(ctx, suite, cases, target):
         require(
             digest(c.artifacts) == c.outputs, "solutions", f"Submission {c.name} changed after measurement"
         )
-        if c.role not in ("nop", "replay"):
-            require(
-                c.vote.get("status") in (PASS, FAIL)
-                and c.vote["status"] == verdict(c.expected)
-                and c.vote["rules"] == c.expected,
-                "solutions",
-                f"{c.name} needs a confirmed vote before grading",
-            )
+        require(
+            c.vote.get("status") in (PASS, FAIL)
+            and c.vote["status"] == verdict(c.expected)
+            and c.vote["rules"] == c.expected
+            and UNKNOWN not in c.expected.values(),
+            "solutions",
+            f"{c.name} needs a confirmed vote before grading",
+        )
         actual = grade(ctx, suite, c.artifacts, c.name, target)
         rows.append(
             dict(
@@ -35,7 +34,8 @@ def compare(ctx, suite, cases, target):
                 vote=c.vote.get("status"),
                 actual=actual,
                 evidence=str((c.artifacts.parent / "submission.json").relative_to(ctx.root)),
-                match=all(v != UNKNOWN and (v == PASS) == actual[k] for k, v in c.expected.items()),
+                match=actual.keys() == c.expected.keys()
+                and all(v != UNKNOWN and (v == PASS) == actual[k] for k, v in c.expected.items()),
             )
         )
     return rows
@@ -54,11 +54,11 @@ def summarize(rows):
             positives.append(row["name"])
         if outcome == PASS and not passed:
             negatives.append(row["name"])
-        wrong = False
+        wrong = expected.keys() != actual.keys()
         for rule, status in expected.items():
             if status == UNKNOWN:
                 pending.setdefault(row["name"], []).append(rule)
-            elif (status == PASS) != actual[rule]:
+            elif rule in actual and (status == PASS) != actual[rule]:
                 wrong = True
                 errors = per_rule.setdefault(rule, {"false_positives": [], "false_negatives": []})
                 errors["false_negatives" if status == PASS else "false_positives"].append(row["name"])
@@ -76,12 +76,74 @@ def summarize(rows):
     )
 
 
+PUBLIC_FIELDS = ("artifact", "operator", "reference", "tolerance", "justification")
+PRIVATE_FIELDS = ("observable", "check", "violation", "boundary")
+
+
+def public_terms(rule):
+    return {"criterion": rule["text"], **{k: rule[k] for k in PUBLIC_FIELDS if k in rule}}
+
+
+def contract_gaps(ctx):
+    """Detect omissions, additions and changed conditions even if all sampled grades agree."""
+    public, draft = ctx.requirements, ctx.draft
+    checks = ctx.initial.files["checks"]
+    changed = {}
+    for key in public.keys() & draft.keys():
+        terms = public_terms(public[key])
+        fields = [k for k in ("criterion", *PUBLIC_FIELDS) if terms.get(k) != draft[key].get(k)]
+        if fields:
+            changed[key] = fields
+    return {
+        k: v
+        for k, v in {
+            "missing_rules": sorted(public.keys() - draft.keys()),
+            "extra_rules": sorted(draft.keys() - public.keys()),
+            "changed_terms": changed,
+            "missing_checks": sorted(public.keys() - checks.keys()),
+            "extra_checks": sorted(checks.keys() - public.keys()),
+        }.items()
+        if v
+    }
+
+
+def revise_rubric(ctx, spec):
+    updates = spec.get("rubric_updates", {})
+    require(
+        isinstance(updates, dict) and updates.keys() <= ctx.requirements.keys(),
+        "refinement",
+        "Rubric updates must reference public requirements",
+    )
+    revised = {}
+    for key, rule in ctx.requirements.items():
+        original = ctx.draft.get(key, {})
+        patch = updates.get(key, {})
+        require(
+            isinstance(patch, dict) and patch.keys() <= set(PRIVATE_FIELDS),
+            "refinement",
+            f"Only private evaluation methods may change for {key}",
+        )
+        methods = {field: patch.get(field, original.get(field)) for field in PRIVATE_FIELDS}
+        require(
+            all(nonempty(value) for value in methods.values()),
+            "refinement",
+            f"Supply the missing evaluation methods for {key}",
+        )
+        revised[key] = {"from": original.get("from", []), **public_terms(rule), **methods}
+    return revised
+
+
 def record_revision(ctx, spec, diagnosis):
+    revised = revise_rubric(ctx, spec)
+    known = ctx.draft.keys() | ctx.requirements.keys()
+    rubric_diff = {
+        k: {"before": ctx.draft.get(k), "after": revised.get(k)}
+        for k in sorted(known)
+        if ctx.draft.get(k) != revised.get(k)
+    }
     reasons = spec.get("reasons", {})
     require(
-        isinstance(reasons, dict)
-        and reasons.keys() <= ctx.rubric.keys()
-        and all(nonempty(r) for r in reasons.values()),
+        isinstance(reasons, dict) and reasons.keys() <= known and all(nonempty(r) for r in reasons.values()),
         "refinement",
         "Invalid revision reasons",
     )
@@ -99,14 +161,15 @@ def record_revision(ctx, spec, diagnosis):
                         tofile="revision/" + path,
                     )
                 )
-    changed = {k for k in ctx.rules if f"checks/{k}" in diff}
+    changed = {k for k in known if f"checks/{k}" in diff} | rubric_diff.keys()
     require(
         changed <= reasons.keys() and (not diff or reasons),
         "refinement",
-        "Explain every changed check or fixture",
+        "Explain every changed rubric item, check or fixture",
     )
     change = dict(
         diff=diff,
+        rubric_diff=rubric_diff,
         reasons=reasons,
         errors=diagnosis["rule_errors"],
         feedback=ctx.repair_reason,
@@ -114,10 +177,13 @@ def record_revision(ctx, spec, diagnosis):
     )
     save(ctx.folder / "revision.json", change)
     ctx.event("revision", **change)
+    ctx.final_rubric = revised
 
 
 def diagnose(ctx, rows, filename, action):
     report = summarize(rows)
+    if action == "compare":
+        report["contract_gaps"] = contract_gaps(ctx)
     save(ctx.folder / filename, dict(cases=rows, **report))
     ctx.event(action, submissions=len(rows), **report)
     return report
@@ -127,11 +193,10 @@ class EvaluationRefinement:
     def run(self, ctx):
         cases = ctx.candidates + ctx.regressions
         ctx.grader = ctx.initial
+        ctx.final_rubric = {}
         before = compare(ctx, ctx.initial, cases, "verifier")
         diagnosis = diagnose(ctx, before, "before.json", "compare")
-        if diagnosis["pending"]:
-            evidence_error(ctx, "Missing observations for " + str(diagnosis["pending"]), kind="unknown")
-        if diagnosis["discrepancies"] or ctx.repair_reason:
+        if diagnosis["contract_gaps"] or diagnosis["discrepancies"] or ctx.repair_reason:
             errors = list(diagnosis["rule_errors"].values())
             prompt = repair(
                 any(e["false_positives"] for e in errors), any(e["false_negatives"] for e in errors)
@@ -155,7 +220,11 @@ class EvaluationRefinement:
                 attempts=[
                     e
                     for e in history
-                    if (e["stage"] == "solutions" and e["action"] in ("trial_error", "submission", "result"))
+                    if (
+                        e["stage"] == "solutions"
+                        and e["action"] in ("trial_error", "submission", "result")
+                        and not e.get("label", "").startswith("judge/")
+                    )
                     or (
                         e["stage"] == "refinement" and e["action"] == "result" and e["attempt"] == ctx.attempt
                     )
@@ -167,10 +236,15 @@ class EvaluationRefinement:
             if "need_evidence" in spec:
                 key = spec["need_evidence"]
                 require(key in ctx.rules, "refinement", "Unknown evidence request")
-                evidence_error(ctx, f"Review the independent observation for {key}", rule=key, kind="unknown")
+                ctx.event("need_evidence", rule=key)
+                ctx.candidates.clear()
+                ctx.regressions.clear()
+                ctx.holdout.clear()
+                raise Problem("solutions", f"Recheck {key} with fresh judge experiments")
             ctx.grader = compile_suite(ctx, spec, "revision")
             record_revision(ctx, spec, diagnosis)
             after = compare(ctx, ctx.grader, cases, "refinement")
             remaining = diagnose(ctx, after, "after.json", "rescore")["discrepancies"]
             require(not remaining, "refinement", f"Revision still disagrees on {remaining}")
+        save(ctx.folder / "rubric.json", ctx.rubric)
         freeze(ctx)

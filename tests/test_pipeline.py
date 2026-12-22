@@ -20,7 +20,7 @@ class FixtureRuntime:
         log.write_text("fixture build")
         return str(folder)
 
-    def execute(self, image, script, *, capture=None, outputs=(), submission=None):
+    def execute(self, image, script, *, capture=None, outputs=(), submission=None, experiment=None):
         image = Path(image)
         with TemporaryDirectory() as tmp:
             app = Path(tmp) / "app"
@@ -31,17 +31,18 @@ class FixtureRuntime:
                 assert not (app / "solution").exists()
             else:
                 shutil.copytree(submission, app)
-                if script == "sh /tests/test.sh":
-                    script = 'sh "$TEST_RUNNER"'
-                else:
-                    assert script.startswith("export TESTS_DIR=") and image.name == "audit"
+                assert script == "sh /tests/test.sh"
+                script = 'sh "$TEST_RUNNER"'
             env = {
                 "APP_DIR": str(app),
                 "VERIFIER_LOG_DIR": str(logs),
                 "PATH": os.defpath,
-                "TEST_RUNNER": str(image / "test.sh"),
-                "TESTS_DIR": str(image),
             }
+            if submission is not None:
+                env.update(TEST_RUNNER=str(image / "test.sh"), TESTS_DIR=str(image))
+            if experiment is not None:
+                assert submission is None
+                env["SUBMISSION"] = str(shutil.copytree(experiment, Path(tmp) / "submission"))
             proc = subprocess.run(
                 ["/bin/sh", "-ec", script], cwd=app, env=env, timeout=3, text=True, capture_output=True
             )
@@ -55,7 +56,7 @@ class FixtureRuntime:
                         shutil.copytree(source, dest)
                     elif source.exists():
                         shutil.copyfile(source, dest)
-            if submission is not None and image.name != "audit" and proc.returncode == 0:
+            if submission is not None and proc.returncode == 0:
                 assert (logs / "reward.txt").read_text().strip() in ("0", "1")
             return Result(proc.returncode, proc.stdout + proc.stderr)
 
@@ -83,13 +84,13 @@ class Author:
             "colors": """test -f out/colors && sed '/^$/d' out/colors | cmp -s - "$TESTS_DIR/fixtures/colors" """,
             "count": """test -f out/count && awk 'NF != 1 || $1 !~ /^0*3$/ {bad=1} END {exit (bad || NR != 1)}' out/count""",
         }
-        self.audit = {
+        self.probes = {
             "colors": """sed '/^$/d' "$1" """,
             "count": """awk 'NF==1 && NR==1 && $1 ~ /^[0-9]+$/ {value=$1+0} END{print value}' "$1" """,
         }
         self.references = {
-            "colors": 'sort -u "$TESTS_DIR/inputs/in/queue"',
-            "count": """awk 'END{print NR}' "$TESTS_DIR/inputs/in/queue" """,
+            "colors": 'sort -u "in/queue"',
+            "count": """awk 'END{print NR}' "in/queue" """,
         }
         self.fixture = {"colors": "blue\nred\n"}
         self.initial = self.checks
@@ -113,7 +114,14 @@ class Author:
             }
         if role == "planning":
             return dict(
-                task_specification=dict(instruction=self.instruction, artifacts=self.artifacts),
+                task_specification=dict(
+                    instruction=self.instruction,
+                    artifacts=self.artifacts,
+                    requirements={
+                        key: dict(text=self.rules[key], artifact=path, operator="eq")
+                        for key, path in zip(self.rules, self.artifacts)
+                    },
+                ),
                 environment_plan=dict(
                     files=dict.fromkeys(self.files, "Required starting file"),
                     dependencies=["POSIX sh and core utilities"],
@@ -135,14 +143,21 @@ class Author:
             )
         if role == "environment":
             return dict(base_image="debian:bookworm-slim", install="", files=self.files, smoke=self.smoke)
-        if role == "audit":
-            return dict(checks=self.audit, references=self.references, fixtures={})
         if role == "refinement":
             self.revisions += 1
             return dict(
                 checks=self.checks,
                 fixtures=self.fixture,
                 reasons={k: f"Measure {v}" for k, v in self.rules.items()},
+                rubric_updates={
+                    k: dict(
+                        check=f"Check {v} on both sides of the boundary",
+                        observable=v,
+                        violation=self.edges[k],
+                        boundary=self.edges[k],
+                    )
+                    for k, v in self.rules.items()
+                },
             )
         if role == "verifier":
             return dict(checks=self.initial, fixtures=self.fixture)
@@ -152,16 +167,28 @@ class Author:
             script = [self.solve, self.other, self.wrong, "exit 1"][(inputs["trial"] - 1) % 4]
             return {"script": script, "done": True}
         if role == "solution_judge":
+            if not inputs["experiments"]:
+                commands = {}
+                for key, script in self.probes.items():
+                    commands[key] = dict(script=f"# judge {inputs['judge_id']}\n{script}")
+                    if key in self.references:
+                        commands[key]["reference"] = self.references[key]
+                return {"run": commands}
             votes = {}
-            for key, reading in inputs["observations"].items():
-                value = reading["observed"]
-                if not reading["present"]:
-                    ok = False
-                elif reading["operator"] == "le":
-                    ok = float(value) <= reading["reference"] + reading["tolerance"]
+            for reading in inputs["experiments"]:
+                key = reading["rule"]
+                value = reading.get("probe", {}).get("output")
+                if reading.get("error"):
+                    status = "UNKNOWN"
+                elif not reading["present"]:
+                    status = FAIL
+                elif key == "delay":
+                    status = PASS if float(value) <= 10.25 else FAIL
                 else:
-                    ok = value == reading["reference"]
-                votes[key] = dict(status=PASS if ok else FAIL, reason=f"Observed {value!r} for {key}")
+                    status = PASS if value == reading["reference"]["output"] else FAIL
+                votes[key] = dict(
+                    status=status, reason=f"Observed {value!r} for {key}", experiment=reading["id"]
+                )
             return {"rules": votes}
         if role == "cases":
             return {"cases": self.cases(inputs["split"], inputs["round"])}
@@ -209,7 +236,7 @@ SH"""
         self.initial = self.checks = {
             "upper": 'test "$(sh scripts/title.sh Zebra)" = ZEBRA && test "$(sh scripts/title.sh a)" = A'
         }
-        self.audit = {"upper": 'sh "$1" purple && sh "$1" b'}
+        self.probes = {"upper": 'sh "$1" purple && sh "$1" b'}
         self.references = {"upper": "printf 'purple\\nb\\n' | tr a-z A-Z"}
         self.fixture = {}
 
@@ -301,15 +328,52 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(proposal["initial_rubric"]["R1"]["sources"], ["S1"])
         self.assertEqual(set(plan["environment_plan"]["files"]), set(self.author.files))
         self.assertEqual(plan["task_specification"]["artifacts"], self.author.artifacts)
-        audit = next(i for k, i in self.author.calls if k == "audit")
+        self.assertNotIn("audit", [k for k, _ in self.author.calls])
         verifier = next(i for k, i in self.author.calls if k == "verifier")
-        self.assertNotIn("refined_rubric", audit)
         self.assertEqual(verifier["refined_rubric"], plan["refined_rubric"])
         for entry in plan["refined_rubric"].values():
             self.assertEqual(entry["from"], ["R1"])
-            self.assertIn(entry["criterion"], audit["instruction"])
-            self.assertNotIn(entry["check"], audit["instruction"])
-            self.assertNotIn(entry["boundary"], audit["instruction"])
+            self.assertIn(entry["criterion"], verifier["instruction"])
+            self.assertNotIn(entry["check"], verifier["instruction"])
+            self.assertNotIn(entry["boundary"], verifier["instruction"])
+
+    def test_missing_and_extra_draft_rules_do_not_define_solution_labels(self):
+        base = self.author
+        base.initial = {"colors": base.checks["colors"], "invented": "exit 0"}
+
+        def answer(role, prompt, inputs):
+            data = base(role, prompt, inputs)
+            if role == "planning":
+                draft = data["refined_rubric"]
+                draft["invented"] = dict(draft.pop("count"), criterion="Use the invented tool")
+            if role == "refinement":
+                data["reasons"]["invented"] = "Unpublished implementation restriction"
+            return data
+
+        self.author = answer
+        result = self.generate()
+        self.assertEqual(result["result"], "accepted", result)
+        ctx = self.pipeline.ctx
+        self.assertEqual(ctx.rules, ["colors", "count"])
+        self.assertNotIn("invented", ctx.instruction)
+        for c in ctx.candidates + ctx.holdout:
+            self.assertEqual(set(c.expected), set(ctx.rules))
+        before = json.loads((ctx.folder / "before.json").read_text())
+        self.assertEqual(
+            before["contract_gaps"],
+            {
+                "missing_rules": ["count"],
+                "extra_rules": ["invented"],
+                "missing_checks": ["count"],
+                "extra_checks": ["invented"],
+            },
+        )
+        change = json.loads((ctx.folder / "revision.json").read_text())
+        self.assertIsNone(change["rubric_diff"]["invented"]["after"])
+        self.assertIsNone(change["rubric_diff"]["count"]["before"])
+        self.assertEqual(set(ctx.rubric), set(ctx.rules))
+        self.assertEqual(set(ctx.grader.files["checks"]), set(ctx.rules))
+        self.assertNotIn("invented", (self.out / "accepted/README.md").read_text())
 
     def test_untraceable_rubrics_go_back_to_their_authors(self):
         base = self.author
@@ -347,8 +411,10 @@ class PipelineTests(unittest.TestCase):
                     self.assertEqual(case.expected[key], PASS if role == "boundary_pass" else FAIL)
                     self.assertEqual(case.exit_code, 0)
         dev, held = [i for k, i in self.author.calls if k == "cases"]
-        self.assertEqual(dev["boundaries"], self.author.edges)
-        self.assertIsNone(held["boundaries"])
+        for request in (dev, held):
+            self.assertNotIn("boundaries", request)
+            self.assertNotIn("criteria", request)
+            self.assertNotIn("feedback", request)
         report = json.loads((ctx.folder / "validation.json").read_text())
         report["cases"] = [r for r in report["cases"] if r["name"] != "held-0-boundary_fail-colors"]
         self.assertEqual(decide(report, [], ctx.rules)["decision"], "retry")
@@ -433,6 +499,8 @@ class PipelineTests(unittest.TestCase):
         judge = next(i for k, i in base.calls if k == "judge")
         self.assertEqual(judge["verifier"]["checks"]["count"], "exit 1")
         self.assertIs(self.pipeline.ctx.grader, self.pipeline.ctx.initial)
+        self.assertEqual(self.pipeline.ctx.rubric, self.pipeline.ctx.draft)
+        self.assertNotEqual(judge["rubric"], self.pipeline.ctx.draft)
         self.assertTrue(any(e["action"] == "rollback" for e in self.events))
         self.assertFalse((self.out / "accepted").exists())
 

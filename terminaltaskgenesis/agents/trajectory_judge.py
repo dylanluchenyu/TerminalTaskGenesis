@@ -7,7 +7,7 @@ from .solutions import CASE_ROLES
 
 def decide(report, issues, rules):
     if report and report["pending"]:
-        issues = issues + [Problem("verifier", f"Collect missing evidence for {report['pending']}")]
+        issues = issues + [Problem("solutions", f"Collect missing evidence for {report['pending']}")]
     if report and report["discrepancies"]:
         issues = issues + [Problem("refinement", f"Repair confirmed rule errors: {report['rule_errors']}")]
     if issues:
@@ -38,7 +38,7 @@ def decide(report, issues, rules):
             and verdicts.get("nop-replay") is False
             and all(
                 row["match"]
-                and (row["role"] in ("nop", "replay") or row["vote"] == verdict(row["expected"]))
+                and row["vote"] == verdict(row["expected"])
                 and set(row["expected"]) == set(rules) == set(row["actual"])
                 and all(
                     s in (PASS, FAIL) and (s == PASS) == row["actual"][k] for k, s in row["expected"].items()
@@ -73,11 +73,11 @@ class TrajectoryJudge:
                 instruction=ctx.instruction,
                 idea=ctx.idea,
                 plan=ctx.plan,
+                rubric=ctx.rubric if ctx.plan else None,
                 workspace=ctx.workspace,
                 trajectory=list(ctx.history),
                 report=report,
                 verifier=ctx.grader.files if ctx.grader else None,
-                audit=ctx.audit.files if ctx.audit else None,
                 submissions=[c.evidence() for c in ctx.candidates + ctx.regressions + ctx.holdout],
             )
             if not isinstance(review["issues"], list):
@@ -91,7 +91,8 @@ class TrajectoryJudge:
                     and nonempty(item["counterevidence"])
                     and nonempty(item["next_experiment"])
                     and isinstance(item["rules"], list)
-                    and set(item["rules"]) <= ctx.plan.get("refined_rubric", {}).keys()
+                    and set(item["rules"])
+                    <= (ctx.requirements.keys() | ctx.draft.keys() if ctx.plan else set())
                     and isinstance(item["events"], list)
                     and item["events"]
                     and all(type(seq) is int and 1 <= seq <= current[-1]["seq"] for seq in item["events"])
@@ -109,6 +110,7 @@ class TrajectoryJudge:
         result = decide(report, issues, ctx.rules if report else [])
         if result.get("target") == "refinement" and ctx.grader is not ctx.initial:
             ctx.grader = ctx.initial
+            ctx.final_rubric = {}
             ctx.event("rollback", restored="initial", regressions=len(ctx.regressions))
         result["evidence_seq"] = [
             e["seq"]
@@ -122,7 +124,7 @@ class TrajectoryJudge:
                 "rescore",
                 "validation",
                 "unstable",
-                "evidence_error",
+                "need_evidence",
                 "equivalent",
                 "vote",
                 "checker_error",
@@ -134,12 +136,10 @@ class TrajectoryJudge:
         ]
         rules = set(report["rule_errors"] if report else ())
         for event in current:
-            if event.get("rule") and event["action"] in ("evidence_error", "checker_error", "equivalent"):
+            if event.get("rule") and event["action"] in ("checker_error", "equivalent", "need_evidence"):
                 rules.add(event["rule"])
             if event["action"] == "vote":
                 rules.update(event["disputed"])
-            if event["action"] == "evidence_error":
-                rules.update(event.get("pending", {}))
         for item in cited:
             if item["target"] == result.get("target"):
                 result["evidence_seq"] = sorted(set(result["evidence_seq"] + item["events"]))

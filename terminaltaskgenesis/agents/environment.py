@@ -58,7 +58,7 @@ class EnvAgent:
         ctx.regressions.clear()
         ctx.holdout.clear()
         ctx.seen_holdouts.clear()
-        ctx.audit = ctx.initial = ctx.grader = None
+        ctx.initial = ctx.grader = None
 
     @staticmethod
     def smoke(ctx, image):

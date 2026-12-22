@@ -83,14 +83,11 @@ class Submission:
     rule: str = ""
     description: str = ""
     edit: str = ""
-    observations: dict = field(default_factory=dict)
     vote: dict = field(default_factory=dict)
 
     @property
     def valid(self):
-        return verdict(self.expected) == PASS and (
-            self.role in ("nop", "replay") or self.vote.get("status") == PASS
-        )
+        return verdict(self.expected) == PASS and self.vote.get("status") == PASS
 
     def evidence(self):
         return dict(
@@ -104,7 +101,6 @@ class Submission:
             script=self.script,
             expected=self.expected,
             status=self.vote.get("status", verdict(self.expected)),
-            observations=self.observations,
             vote=self.vote,
             outputs=self.outputs,
             exit_code=self.exit_code,
@@ -116,7 +112,6 @@ class Suite:
     files: dict
     image: str
     folder: Path
-    references: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -138,11 +133,11 @@ class Run:
     # Public specification, workspace and private grading evidence.
     idea: dict = field(default_factory=dict)
     plan: dict = field(default_factory=dict)
+    final_rubric: dict = field(default_factory=dict)
     instruction: str = ""
     workspace: dict = field(default_factory=dict)
     environment: Path = None
     image: str = ""
-    audit: Suite = None
     initial: Suite = None
     grader: Suite = None
     candidates: list = field(default_factory=list)
@@ -157,16 +152,20 @@ class Run:
         return self.root / f"attempt-{self.attempt:02d}"
 
     @property
-    def rubric(self):
-        return self.plan["refined_rubric"]
-
-    @property
-    def criteria(self):
-        return {key: entry["criterion"] for key, entry in self.rubric.items()}
+    def requirements(self):
+        return self.plan["task_specification"]["requirements"]
 
     @property
     def rules(self):
-        return list(self.rubric)
+        return list(self.requirements)
+
+    @property
+    def draft(self):
+        return self.plan["refined_rubric"]
+
+    @property
+    def rubric(self):
+        return self.final_rubric or self.draft
 
     @property
     def artifacts(self):
@@ -200,13 +199,13 @@ class Run:
         if not isinstance(result, dict):
             raise ValueError(f"{role} must return a JSON object")
         self.event("response", role=role, fields=sorted(result))
+        if role in {"verifier", "solution", "cases", "refinement"} and nonempty(result.get("needs_planning")):
+            raise Problem("planning", result["needs_planning"])
         if "missing" in result:
             reason = result["missing"]
             if not nonempty(reason):
                 raise ValueError(f"{role} must explain missing information")
-            target = {"cases": "solutions", "audit": "verifier", "refinement": "planning"}.get(
-                role, self.stage
-            )
+            target = {"cases": "solutions", "refinement": "planning"}.get(role, self.stage)
             if role in {"solution", "solution_judge", "judge"}:
                 raise ValueError(reason)
             raise Problem(target, reason)

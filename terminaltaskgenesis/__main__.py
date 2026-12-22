@@ -24,7 +24,7 @@ def main():
         help="Use these local materials instead of the web",
     )
     parser.add_argument("--model", default=os.getenv("MODEL"))
-    parser.add_argument("--auditor-model", help="Separate model for independent evidence")
+    parser.add_argument("--auditor-model", help="Case generation model and default for the three judges")
     parser.add_argument(
         "--judge-models",
         nargs=3,

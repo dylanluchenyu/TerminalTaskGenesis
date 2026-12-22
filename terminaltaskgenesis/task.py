@@ -43,7 +43,8 @@ memory_mb = 1024
         lines.append(f"- Dropped {key} — {reason}")
     lines.extend(["", "## Grading", ""])
     for key, entry in ctx.rubric.items():
-        lines.append(f"- {key} (from {', '.join(entry['from'])}) — {entry['criterion']} · {entry['check']}")
+        source = ", ".join(entry["from"]) or "public instruction"
+        lines.append(f"- {key} (from {source}) — {entry['criterion']} · {entry['check']}")
     lines.extend(
         [
             "",
