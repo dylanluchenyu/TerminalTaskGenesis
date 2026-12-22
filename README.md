@@ -4,6 +4,50 @@ TerminalTaskGenesis turns a topic into an original terminal task with instructio
 
 **The verifier and three judges evaluate the same submissions independently.** The pipeline compares their results and uses the judges’ experiments to correct grading errors.
 
+## Architecture
+
+The pipeline builds the initial verifier from the private rubric before generating solutions. Solvers and judges work from the public task.
+
+```text
+                  User Topic
+                      ↓
+               Research Agent
+               ├── Task Idea
+               ├── Materials
+               └── Initial Rubric
+                      ↓
+               Planning Agent
+               ├── Task Specification
+               ├── Environment Plan
+               └── Draft Rubric (private)
+                      ↓
+                  Env Agent
+                      ↓
+           Public Task + Workspace
+          ┌───────────┴────────────┐
+          ↓                        ↓
+   Initial Verifier         Solution Agents
+          │                 ├── Diverse Solutions
+          │                 ├── Targeted Mutations
+          │                 └── Boundary Cases
+          │                        ↓
+          │                3 Independent Judges
+          │                Experiments + Voting
+          ↓                        ↓
+   Verifier Results         Independent Labels
+          └───────────┬────────────┘
+                      ↓
+            Evaluation Refinement
+            ├── Revise the Rubric
+            └── Repair the Verifier
+                      ↓
+                  Validation
+                      ↓
+               Trajectory Judge ──→ Retry or Archive
+                      ↓
+                   Accepted
+```
+
 ## The eight-stage pipeline
 
 | Stage | Responsibility |
