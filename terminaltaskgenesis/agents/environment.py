@@ -54,10 +54,7 @@ class EnvAgent:
         self.smoke(ctx, ctx.image)
         ctx.event("baseline", files=manifest["baseline"], image=ctx.image)
         # Replacing the workspace invalidates all cached submissions and probes.
-        ctx.candidates.clear()
-        ctx.regressions.clear()
-        ctx.holdout.clear()
-        ctx.seen_holdouts.clear()
+        ctx.reset_submissions()
         ctx.initial = ctx.grader = None
 
     @staticmethod

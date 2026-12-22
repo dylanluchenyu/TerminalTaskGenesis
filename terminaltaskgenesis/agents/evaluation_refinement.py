@@ -4,7 +4,7 @@ from difflib import unified_diff
 
 from ..core import FAIL, PASS, UNKNOWN, Problem, digest, nonempty, require, save, verdict
 from ..task import freeze
-from .initial_verifier import compile_suite, grade
+from .initial_verifier import check_boundaries, compile_suite, grade
 from .prompts import repair
 
 
@@ -77,7 +77,7 @@ def summarize(rows):
 
 
 PUBLIC_FIELDS = ("artifact", "operator", "reference", "tolerance", "justification")
-PRIVATE_FIELDS = ("observable", "check", "violation", "boundary")
+PRIVATE_FIELDS = ("observable", "check", "violation")
 
 
 def public_terms(rule):
@@ -148,7 +148,7 @@ def record_revision(ctx, spec, diagnosis):
         "Invalid revision reasons",
     )
     diff = {}
-    for group in ("checks", "fixtures"):
+    for group in ("checks", "comparisons", "fixtures"):
         old, new = ctx.initial.files.get(group, {}), spec.get(group, {})
         for key in sorted(old.keys() | new.keys()):
             if old.get(key) != new.get(key):
@@ -161,7 +161,7 @@ def record_revision(ctx, spec, diagnosis):
                         tofile="revision/" + path,
                     )
                 )
-    changed = {k for k in known if f"checks/{k}" in diff} | rubric_diff.keys()
+    changed = {k for k in known if f"checks/{k}" in diff or f"comparisons/{k}" in diff} | rubric_diff.keys()
     require(
         changed <= reasons.keys() and (not diff or reasons),
         "refinement",
@@ -191,7 +191,8 @@ def diagnose(ctx, rows, filename, action):
 
 class EvaluationRefinement:
     def run(self, ctx):
-        cases = ctx.candidates + ctx.regressions
+        require(ctx.development, "solutions", "Missing finalized development set")
+        cases = [*ctx.development, *ctx.regressions]
         ctx.grader = ctx.initial
         ctx.final_rubric = {}
         before = compare(ctx, ctx.initial, cases, "verifier")
@@ -204,6 +205,8 @@ class EvaluationRefinement:
             baseline = max(e["seq"] for e in ctx.history if e["action"] == "baseline")
             history = [e for e in ctx.history if e["seq"] > baseline]
 
+            submissions = [c for c in cases if c.role != "nop"]
+            confirmed = {c.name for c in cases}
             spec = ctx.ask(
                 "refinement",
                 prompt,
@@ -211,9 +214,10 @@ class EvaluationRefinement:
                 plan=ctx.plan,
                 workspace=ctx.workspace,
                 original=ctx.initial.files,
-                submissions=[c.evidence() for c in cases],
-                correct=[c.name for c in cases if c.vote.get("status") == PASS],
-                incorrect=[c.name for c in cases if c.vote.get("status") == FAIL],
+                submissions=[c.evidence() for c in submissions],
+                controls=[c.evidence() for c in cases if c.role == "nop"],
+                correct=[c.name for c in submissions if c.status == PASS],
+                incorrect=[c.name for c in submissions if c.status == FAIL],
                 grades=before,
                 diagnosis=diagnosis,
                 feedback=ctx.repair_reason,
@@ -222,8 +226,10 @@ class EvaluationRefinement:
                     for e in history
                     if (
                         e["stage"] == "solutions"
-                        and e["action"] in ("trial_error", "submission", "result")
-                        and not e.get("label", "").startswith("judge/")
+                        and (
+                            (e["action"] == "submission" and e["name"] in confirmed)
+                            or (e["action"] == "result" and e["label"].split("/")[0] in confirmed)
+                        )
                     )
                     or (
                         e["stage"] == "refinement" and e["action"] == "result" and e["attempt"] == ctx.attempt
@@ -237,12 +243,11 @@ class EvaluationRefinement:
                 key = spec["need_evidence"]
                 require(key in ctx.rules, "refinement", "Unknown evidence request")
                 ctx.event("need_evidence", rule=key)
-                ctx.candidates.clear()
-                ctx.regressions.clear()
-                ctx.holdout.clear()
+                ctx.extra_target = key
                 raise Problem("solutions", f"Recheck {key} with fresh judge experiments")
             ctx.grader = compile_suite(ctx, spec, "revision")
             record_revision(ctx, spec, diagnosis)
+            check_boundaries(ctx, ctx.grader, "refinement")
             after = compare(ctx, ctx.grader, cases, "refinement")
             remaining = diagnose(ctx, after, "after.json", "rescore")["discrepancies"]
             require(not remaining, "refinement", f"Revision still disagrees on {remaining}")

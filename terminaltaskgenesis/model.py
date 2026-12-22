@@ -34,7 +34,9 @@ class Model:
         )
         model = self.auditor if role == "cases" else self.name
         if role == "solution_judge":
-            model = self.judge_models[inputs["judge_id"] - 1]
+            # Route the request without assigning the reviewer an identity in the prompt.
+            inputs = inputs.copy()
+            model = self.judge_models[inputs.pop("judge_id") - 1]
         body = {
             "model": model,
             "messages": [

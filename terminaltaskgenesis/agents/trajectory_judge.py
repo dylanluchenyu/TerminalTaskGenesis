@@ -2,7 +2,6 @@
 
 from ..core import FAIL, PASS, STAGES, Problem, nonempty, verdict
 from .prompts import REVIEW
-from .solutions import CASE_ROLES
 
 
 def decide(report, issues, rules):
@@ -16,16 +15,9 @@ def decide(report, issues, rules):
     if report:
         verdicts = {r["name"]: all(r["actual"].values()) for r in report["cases"]}
         covered = {
-            (r["split"], r["rule"], r["role"])
+            (r["split"], r["rule"])
             for r in report["cases"]
-            if r["role"] in CASE_ROLES
-            and r["match"]
-            and r["parent"]
-            and (
-                verdict(r["expected"]) == PASS
-                if r["role"] == "boundary_pass"
-                else r["expected"][r["rule"]] == FAIL
-            )
+            if r["role"] == "mutation" and r["match"] and r["parent"] and r["expected"][r["rule"]] == FAIL
         }
         if (
             report["clean_build"]
@@ -47,12 +39,7 @@ def decide(report, issues, rules):
             )
             and not report["false_positives"]
             and not report["false_negatives"]
-            and all(
-                (split, rule, role) in covered
-                for split in ("dev", "held")
-                for rule in rules
-                for role in CASE_ROLES
-            )
+            and all((split, rule) in covered for split in ("dev", "held") for rule in rules)
         ):
             return dict(decision="accepted")
     return dict(decision="retry", target="validation", reason="Incomplete acceptance evidence")
@@ -125,6 +112,7 @@ class TrajectoryJudge:
                 "validation",
                 "unstable",
                 "need_evidence",
+                "boundary_check",
                 "equivalent",
                 "vote",
                 "checker_error",
@@ -137,6 +125,8 @@ class TrajectoryJudge:
         rules = set(report["rule_errors"] if report else ())
         for event in current:
             if event.get("rule") and event["action"] in ("checker_error", "equivalent", "need_evidence"):
+                rules.add(event["rule"])
+            if event["action"] == "boundary_check" and event["exit_code"] != event["expected_exit"]:
                 rules.add(event["rule"])
             if event["action"] == "vote":
                 rules.update(event["disputed"])

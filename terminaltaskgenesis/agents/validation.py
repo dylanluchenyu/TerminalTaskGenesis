@@ -4,6 +4,7 @@ from .. import runtime
 from ..core import FAIL, Problem, Suite, digest, require, save, verdict
 from .environment import EnvAgent
 from .evaluation_refinement import compare, summarize
+from .initial_verifier import check_boundaries
 from .solutions import execute_script, generate_cases, label
 
 
@@ -36,6 +37,7 @@ class Validation:
         except RuntimeError as exc:
             raise Problem(target, str(exc)) from exc
 
+        check_boundaries(ctx, verifier, target)
         # The reference must run verbatim from the exported solution, with no private files.
         replay = []
         for i, c in enumerate(ctx.valid_solutions):
@@ -55,25 +57,9 @@ class Validation:
         )
         require(result.code == 0, "environment", "Cannot replay the no-op")
         require(verdict(nop.expected) == FAIL, "planning", "Clean no-op already meets the task")
-        if not ctx.holdout:
-            holdout = generate_cases(ctx, "held", image)
-            prior = ctx.candidates + ctx.seen_holdouts
-            known = {c.script.strip() for c in prior}
-            require(
-                not any(c.script.strip() in known for c in holdout),
-                "solutions",
-                "Validation repeated a development submission",
-            )
-            # An exact-answer task may have only one valid output. Wrong artifacts must be new.
-            require(
-                not any(c.outputs == old.outputs for c in holdout if not c.valid for old in prior),
-                "solutions",
-                "Generate new targeted errors for the held-out cases",
-            )
-            ctx.holdout = holdout
-            ctx.seen_holdouts.extend(holdout)
+        generate_cases(ctx, "held", image)
         save(ctx.folder / "held-out.json", [c.evidence() for c in ctx.holdout])
-        cases = ctx.candidates + ctx.regressions + replay + [nop] + ctx.holdout
+        cases = [*ctx.development, *ctx.regressions, *replay, nop, *ctx.holdout]
         try:
             rows = compare(ctx, verifier, cases, target)
             repeat = compare(ctx, verifier, cases, target)

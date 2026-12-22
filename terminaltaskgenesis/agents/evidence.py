@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 
 from .. import runtime
 from ..core import FAIL, PASS, UNKNOWN, nonempty
+from .planning import accepts_number
 
 
 def compare_value(value, reference, rule):
@@ -17,19 +18,10 @@ def compare_value(value, reference, rule):
         return UNKNOWN
     if not observed.is_finite():
         return UNKNOWN
-    expected = Decimal(str(reference))
-    tolerance = Decimal(str(rule.get("tolerance", 0)))
-    op = rule["operator"]
-    if op == "le":
-        ok = observed <= expected + tolerance
-    elif op == "ge":
-        ok = observed >= expected - tolerance
-    else:
-        ok = abs(observed - expected) <= tolerance
-    return PASS if ok else FAIL
+    return PASS if accepts_number(rule, observed) else FAIL
 
 
-def experiment(ctx, image, candidate, judge, index, key, request):
+def experiment(ctx, image, artifacts, label, index, key, request):
     """Return only this judge's observations. No verifier, private rubric or peer results."""
     rule = ctx.requirements[key]
     path = rule["artifact"]
@@ -39,10 +31,8 @@ def experiment(ctx, image, candidate, judge, index, key, request):
         raise ValueError("Expected a shell command for the experiment and any reference")
     if "reference" in rule and reference is not None:
         raise ValueError("A public target cannot be replaced by a reference command")
-    record = dict(
-        id=index, rule=key, artifact=path, script=script, present=(candidate.artifacts / path).exists()
-    )
-    label = f"judge/{candidate.name}/{judge}/{index}/{key}"
+    record = dict(id=index, rule=key, artifact=path, script=script, present=(artifacts / path).exists())
+    label = f"{label}/{index}/{key}"
 
     def run(action, command, folder):
         # A missing prefix means the runtime truncated the output.
@@ -58,13 +48,13 @@ def experiment(ctx, image, candidate, judge, index, key, request):
 
     command = 'set -- "$SUBMISSION"/' + shlex.quote(path) + "\n" + script
     try:
-        observed = run("probe", command, candidate.artifacts)
+        observed = run("probe", command, artifacts)
         if not record["present"]:
             # A required deliverable is absent from the captured inventory.
             return record
         if observed is None:
             record["error"] = "missing observation or failed command"
-        elif observed != run("repeat", command, candidate.artifacts):
+        elif observed != run("repeat", command, artifacts):
             record["error"] = "conflicting observations"
         else:
             empty = ctx.folder / "empty"

@@ -3,6 +3,7 @@
 import json
 import math
 import re
+from decimal import Decimal
 
 from ..core import nonempty, relative, require, save
 from .prompts import PLAN
@@ -35,17 +36,43 @@ def validate_measurement(key, entry, outputs):
     )
 
 
+def numeric_limits(rule):
+    """Inclusive bounds shared by the published instruction and the evidence checks."""
+    ref = Decimal(str(rule["reference"]))
+    tol = Decimal(str(rule.get("tolerance", 0)))
+    lower = None if rule["operator"] == "le" else ref - tol
+    upper = None if rule["operator"] == "ge" else ref + tol
+    return lower, upper
+
+
+def accepts_number(rule, value):
+    lower, upper = numeric_limits(rule)
+    return (lower is None or value >= lower) and (upper is None or value <= upper)
+
+
 def public_condition(rule):
-    op = {"eq": "=", "ge": ">=", "le": "<="}[rule["operator"]]
-    target = (
-        json.dumps(rule["reference"], ensure_ascii=False)
-        if "reference" in rule
-        else "the result derived from the starting materials"
-    )
-    condition = f"{rule['text']} (artifact `{rule['artifact']}`, {op} {target}"
+    description = f"{rule['text']} (artifact `{rule['artifact']}`)"
+    target = rule.get("reference")
+    if not number(target):
+        expected = (
+            json.dumps(target, ensure_ascii=False)
+            if target is not None
+            else "the result derived from the starting materials"
+        )
+        return f"{description}. The result must equal {expected}."
+
+    lower, upper = numeric_limits(rule)
+    if lower is None:
+        condition = f"value <= {upper:f}"
+    elif upper is None:
+        condition = f"value >= {lower:f}"
+    elif lower == upper:
+        condition = f"value = {lower:f}"
+    else:
+        condition = f"{lower:f} <= value <= {upper:f}"
     if "tolerance" in rule:
-        condition += f", absolute tolerance {rule['tolerance']}"
-    return condition + ")"
+        description += f". Target {target}, absolute tolerance {rule['tolerance']}"
+    return f"{description}. Pass if `{condition}`."
 
 
 class PlanningAgent:
@@ -80,11 +107,10 @@ class PlanningAgent:
                 and parents
                 and set(parents) <= initial.keys()
                 and all(
-                    nonempty(entry[field])
-                    for field in ("criterion", "check", "boundary", "observable", "violation")
+                    nonempty(entry[field]) for field in ("criterion", "check", "observable", "violation")
                 ),
                 "planning",
-                f"Rule {key} needs initial rubric IDs, a public condition, a check and a boundary",
+                f"Rule {key} needs initial rubric IDs, a public condition, an observable, a check and a violation",
             )
             used.update(parents)
         dropped = plan.get("dropped", {})
@@ -123,6 +149,7 @@ class PlanningAgent:
                 "planning",
                 f"Unprovided path /app/{path}",
             )
+        ctx.reset_submissions()
         ctx.plan = plan
         ctx.final_rubric = {}
         lines = [spec["instruction"], "\nWork in /app. All listed paths are relative to this directory."]

@@ -48,11 +48,13 @@ PLAN = prompt(
     "Planning Agent. Prepare a self-contained offline Linux task before any solutions exist.",
     "Research proposal, previous plan and feedback if provided.",
     """1. Author the public task first. Define the goal, input domain, deliverables, constraints and symptom.
-Use one stable ASCII ID per mandatory condition. Specify units, workload, scope including unseen
-inputs, allowed equivalents and aggregation where relevant. State how to derive exact outputs.
+Use one stable ASCII ID per mandatory condition. Define exactly what is measured, in which
+units, over what workload and how results are aggregated. State the scope of unseen inputs,
+allowed equivalents and how to derive exact outputs.
 2. Publish each bound with operator le or ge and a finite reference. For eq provide a public
 constant or omit reference for exact text derived from pristine inputs. Justify any absolute
-tolerance. The runner prints the text, artifact, comparison and tolerance. All IDs must pass.
+tolerance. The runner prints the effective inclusive pass condition in instruction.md. Do not
+apply tolerance twice or leave any decision to the private rubric. All IDs must pass.
 Describe any composite metric in its text, including its formula. Do not reveal answers or test data.
 3. Plan all tools and files, including faulty code, data and reproduction steps where promised.
 4. Treat the research rubric as a proposal. Draft a private grading method for each published ID.
@@ -68,7 +70,7 @@ such as fast or close without an operational definition. Leave implementation ch
 "smoke":"initial conditions to establish"},
 "refined_rubric":{"rule_id":{"from":["R1"],"criterion":"public property and scope","artifact":"path",
 "observable":"property","check":"private measurement method","violation":"plausible error",
-"boundary":"passing and failing edges","operator":"eq","reference":10,"tolerance":0.1,
+"operator":"eq","reference":10,"tolerance":0.1,
 "justification":"basis for tolerance"}},"dropped":{"unused initial ID":"reason"}}.
 Use {} for no dropped rules. Omit inapplicable reference, tolerance and justification.""",
 )
@@ -91,16 +93,22 @@ AMBIGUITY = """If the public task lacks a decision-critical condition, return on
 Never infer an unpublished threshold, tolerance, input scope, equivalence or scoring formula.
 Use this only for a specification gap, not a broken script or missing observation."""
 
-SUITE = """Return the complete {"checks":{"rule_id":"POSIX sh script"},"fixtures":{"path":"text"}}.
-Provide exactly one script per public rule. Use {} for no fixtures. In /app only declared artifacts
-are present. Use "$TESTS_DIR/inputs" for pristine files and "$TESTS_DIR/fixtures" for private data.
-Exit 0 on compliance, 1 on violation or missing artifact, 2 on checker error. Log useful diagnostics."""
+SUITE = """Return {"checks":{"rule_id":"POSIX sh script"},"comparisons":{"numeric_id":"POSIX sh script"},
+"fixtures":{"path":"text"}}. Provide one check per public ID. Use {} for empty maps.
+In /app only declared artifacts are present. Use "$TESTS_DIR/inputs" for pristine files
+and "$TESTS_DIR/fixtures" for private data. Exit 1 for missing or malformed artifacts and 2
+on checker errors. For text or derived targets, exit 0 on compliance and 1 on violation.
+For every published numeric target, separate measurement from comparison. The check validates
+the artifact and prints only the measured number on success (exit 0). Send diagnostics to stderr.
+Provide a separate comparison script for exactly those numeric IDs. Read the number from "$1",
+apply the published operator and absolute tolerance, and exit 0 on compliance or 1 on violation.
+This script must work without any submission. The runner tests it at and around each limit."""
 
 WRITE = prompt(
     "Initial Verifier. Implement every published rule before blind solution attempts.",
     "Public instruction, starting workspace, private draft rubric and any earlier broken checks or regressions.",
-    """Use the public IDs and conditions if the draft disagrees. Measure behavior, enforce the published bounds and exercise meaningful
-edges with private inputs. Accept equivalent encodings and implementation choices whenever permitted.""",
+    """Use the exact pass conditions in instruction.md even if the private draft disagrees. Measure behavior, enforce the published bounds and exercise meaningful
+edges with private inputs. Handle relevant nonnumeric edge cases in the checks themselves. Accept equivalent encodings and implementation choices whenever permitted.""",
     """No access to independent measurement code or future attempts. Do not trust self-reports, impose
 incidental structure or compare against a single solution. Isolate submitted code from private labels."""
     + "\n"
@@ -123,62 +131,53 @@ Do not claim execution success. The runner records actual artifacts and output."
 to submit. done is a boolean. Submit the complete script on the final turn.""",
 )
 
-JUDGE_FOCUSES = (
-    "Recompute expected properties directly from the public inputs.",
-    "Design a discriminating experiment for a boundary, unit or scope error.",
-    "Probe for counterexamples while allowing equivalent implementations.",
-)
-
-
-SOLUTION_JUDGES = tuple(
-    prompt(
-        "Independent Solution Judge. Verify one executed submission. " + focus,
-        """Public instruction, files, dependencies, base image, candidate script, exit code, terminal
-output, artifact hashes and optional previews. You also receive your judge_id, remaining tool rounds
-and only your own prior experiments. A truncated preview is incomplete.""",
-        """1. Derive the pass conditions from the instruction. Inspect the solution and what it produced.
-2. Design a concrete experiment for every public ID. Call run with one or more IDs per round.
-Each script runs in a fresh offline /bin/sh -ec with pristine inputs in /app. "$SUBMISSION"
-holds a disposable copy of all submitted artifacts. "$1" is the path to this ID's artifact.
-Inspect data, invoke the submitted program on new inputs, or independently recompute an invariant.
-3. Print the measured number in public units or short canonical text. Exit zero on a successful
+SOLUTION_JUDGE = prompt(
+    "Independent Solution Judge. Reproduce and assess the entire submission against every public requirement.",
+    """Public instruction, files, dependencies, base image, submitted script, original exit code,
+terminal output and artifact hashes with optional previews. The runner has independently executed
+the complete script for you in a fresh public workspace. replay contains your exit code, output
+and artifact hashes. You also receive remaining tool rounds and only your own prior experiments.""",
+    """1. Read the entire task. Derive the pass condition for each public ID. Inspect the full script,
+original results and your replay. A truncated preview is incomplete. Investigate discrepancies.
+2. Choose your own verification methods for every requirement. You may recompute expected results,
+inspect artifacts, exercise a program on new inputs or test invariants. Accept equivalent solutions.
+Request one or more experiments per round with run. Each command runs in a fresh offline
+/bin/sh -ec with pristine inputs in /app. "$SUBMISSION" holds a disposable copy of your replay's
+artifacts. "$1" is the path to the current ID's artifact. If the replay artifacts differ, the
+runner also runs your experiment on the original submission and returns it under original.
+3. Print a measured number in public units or short canonical text. Exit zero on a successful
 measurement even if the solution is wrong. Exit nonzero if measurement is impossible, including
 when "$1" is missing. For a derived target also supply a reference command computing expected
 text from pristine inputs alone in a separate copy, without access to the candidate.
-4. Inspect actual probe, repeat, empty-control and reference results. Follow up on gaps or errors
-within remaining rounds. When remaining is zero, give your final votes. Cite a returned experiment
-ID for every PASS or FAIL. Describe the observed value and why it satisfies or violates the task.""",
-        """Never use a verifier, private rubric, peer vote, assumed intent or self-reported success.
-Never emit a constant answer, boolean or grade as a measurement. Do not change the submitted
-solution to obtain a passing reading. A missing mandatory artifact is a violation. A failed
-experiment, a failed solver command alone or insufficient evidence cannot establish a violation.
-Use UNKNOWN if unresolved. The runner repeats observations and checks the published comparisons."""
-        + "\n"
-        + AMBIGUITY,
-        """For an experiment return {"run":{"rule_id":{"script":"shell commands","reference":"shell commands"}}}.
+4. Inspect the probe, repeat, empty-control and reference results. Follow up on gaps or conflicts
+within the remaining rounds. When remaining is zero, return final votes for every public ID.
+Cite a returned experiment ID for every PASS or FAIL and explain how the observation supports it.""",
+    """Review the whole solution independently. Never rely on a verifier, private rubric, peer vote,
+assumed intent or self-reported success. Never emit a constant answer, boolean or grade as a
+measurement. Do not change the solution to get a passing reading. A missing mandatory artifact
+is a violation. A failed command alone is insufficient evidence. Use UNKNOWN for unresolved
+discrepancies or missing evidence. The runner checks observations against public conditions."""
+    + "\n"
+    + AMBIGUITY,
+    """For an experiment return {"run":{"rule_id":{"script":"shell commands","reference":"shell commands"}}}.
 Omit reference for a published constant. For final votes return only
 {"rules":{"rule_id":{"status":"PASS","reason":"specific evidence","experiment":1}}}.
 Include each public ID once. status is PASS, FAIL or UNKNOWN. UNKNOWN may omit experiment.""",
-    )
-    for focus in JUDGE_FOCUSES
 )
 
 
 CASES = prompt(
-    "Mutation Generation Agent. Design targeted edits and boundary pairs from a parent accepted by voting.",
-    "Public instruction and workspace, parent script, split and round. Derive edges only from the public task.",
-    """1. For each rule identify an observable change that would violate the published requirement.
-2. Propose one realistic error, one just-inside case and one just-outside case.
-Each edit runs separately in /app after the parent. Change one observable property where possible.
-Keep outputs loadable, other rules intact and the two wrong artifacts distinct. For held, derive
-fresh, subtle cases from public requirements and vary them across rounds.""",
+    "Mutation Generation Agent. Design targeted edits to a parent accepted by voting.",
+    "Public instruction and workspace, one parent script, requested target IDs, split and round.",
+    """For each requested target introduce one small, realistic mistake that violates that requirement.
+Each edit runs separately in /app after the parent. Keep outputs loadable and preserve other
+requirements where possible. For held, derive fresh mistakes and vary them across rounds.""",
     """Never access tests, scores or other candidates. Do not rewrite the whole solution or simply
 fail the command. Equivalent changes remain valid. The runner executes edits and independent judges vote on the evidence."""
     + "\n"
     + AMBIGUITY,
-    """Return {"cases":{"rule_id":{"mutation":{"edit":"POSIX sh commands","description":"error"},
-"boundary_pass":{"edit":"commands","description":"allowed edge"},
-"boundary_fail":{"edit":"commands","description":"nearby violation"}}}}. Cover every ID. Exit 0.""",
+    """Return {"cases":{"rule_id":{"edit":"POSIX sh commands","description":"error"}}}.
+Cover only the requested targets, once each. Do not annotate edits with their intent. Each edit must exit 0.""",
 )
 
 FALSE_ACCEPT = """False accepts. Reproduce the measured violation. Locate the missing or ineffective
@@ -193,7 +192,7 @@ def repair(false_accepts, false_rejects):
     ]
     return prompt(
         "Evaluation Refinement Agent. Correct the private rubric and executable verifier under a fixed public task.",
-        """Instruction, plan and rubric, workspace, original verifier, submissions, voted correct and incorrect IDs, each judge's experiments and cited readings,
+        """Instruction, plan and rubric, workspace, original verifier, submissions, confirmed positive and negative IDs, separate controls, each judge's experiments and cited readings,
 recorded execution logs, per-rule discrepancies, feedback and previous refinement history.""",
         "\n".join(
             procedures
@@ -206,14 +205,14 @@ extra IDs and reruns every confirmed case and regression. Explain all changes wi
         ),
         """Change only private methods and tests. Never edit a solution, introduce requirements, use verifier scores as labels,
 or special-case a name, hash, submission, script, expected artifact or method. No live holdout access.
-Use only confirmed outcomes. A vote alone cannot justify a new rule. Every valid alternative must pass
+Treat these labels as fixed. A vote alone cannot justify a new rule. Every valid alternative must pass
 and every witnessed violation must fail for the right rule."""
         + "\n"
         + AMBIGUITY,
         SUITE
         + """ Include "reasons":{"rule_id":"evidence for change"} for each affected ID including removals.
 Include "rubric_updates":{"rule_id":{"observable":"what to measure","check":"how to check it",
-"violation":"what fails","boundary":"both sides"}} for revised methods. Supply all four fields
+"violation":"what fails"}} for revised methods. Supply all three fields
 for missing methods. Omit unchanged fields and use {} for unchanged methods. Never edit public terms.""",
         '{"need_evidence":"rule_id"} for an unsupported observation',
     )
@@ -222,8 +221,7 @@ for missing methods. Omit unchanged fields and use {} for unchanged methods. Nev
 REVIEW = prompt(
     "Trajectory Judge. Attribute unresolved failures to the earliest supported cause.",
     "Topic, proposal, instruction, plan with draft, current rubric, workspace, trajectory, submissions, judge experiments, verifier and validation report when available.",
-    """Trace rule, assertion, observation and event IDs. Review dissenting votes against the measurements. Check solution diversity, mutations and
-boundary pairs. Compare the current rubric, checks and public conditions for unsupported assumptions and omissions. Look for a successful alternative that contradicts your diagnosis. Ignore repaired issues.
+    """Trace rule, assertion, observation and event IDs. Review dissenting votes against the measurements. Check solution diversity, targeted mutations and the verifier’s boundary checks. Compare the current rubric, checks and public conditions for unsupported assumptions and omissions. Look for a successful alternative that contradicts your diagnosis. Ignore repaired issues.
 For weak evidence identify the missing observation and a discriminating experiment.""",
     """Use research for a faulty premise, planning for omissions or ambiguous rules, environment
 for a broken setup, verifier for broken initial checks, solutions for unsupported judge experiments, poor attempts

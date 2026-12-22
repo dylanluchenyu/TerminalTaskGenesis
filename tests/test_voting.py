@@ -8,10 +8,11 @@ from threading import Barrier
 from unittest.mock import patch
 
 from test_evidence import Bound
-from test_pipeline import FixtureRuntime
+from test_pipeline import Author, FixtureRuntime
 
+from terminaltaskgenesis.agents.prompts import SOLUTION_JUDGE
 from terminaltaskgenesis.agents.voting import tally
-from terminaltaskgenesis.core import FAIL, PASS, UNKNOWN, verdict
+from terminaltaskgenesis.core import FAIL, PASS, UNKNOWN, digest, verdict
 from terminaltaskgenesis.model import Model
 from terminaltaskgenesis.pipeline import Pipeline
 from terminaltaskgenesis.runtime import Docker, Result
@@ -57,14 +58,29 @@ class VotingTests(unittest.TestCase):
         events = [json.loads(line) for line in (self.ctx.root / "trajectory.jsonl").read_text().splitlines()]
         self.assertEqual(events, self.ctx.history)
         votes = [e for e in events if e["action"] == "vote"]
-        self.assertEqual(len(votes), 2 + 1 + 3 + 3 + 3)
+        self.assertEqual(len(votes), 2 + 1 + 1 + 3 + 1)
         self.assertEqual(
             [e["status"] for e in votes],
-            [PASS, PASS, FAIL, FAIL, PASS, FAIL, PASS, PASS, FAIL, FAIL, PASS, FAIL],
+            [PASS, PASS, FAIL, FAIL, PASS, PASS, FAIL, FAIL],
         )
         for vote in votes:
             self.assertEqual([b["judge_id"] for b in vote["ballots"]], [1, 2, 3])
             self.assertEqual(sum(b["status"] == vote["status"] for b in vote["ballots"]), 2)
+            reruns = [
+                e
+                for e in events
+                if e["action"] == "command"
+                and e["label"].startswith(f"judge/{vote['name']}/")
+                and e["label"].endswith("/replay")
+            ]
+            self.assertEqual(len(reruns), 3)
+            self.assertEqual(len({b["replay_dir"] for b in vote["ballots"]}), 3)
+            for ballot in vote["ballots"]:
+                path = self.ctx.root / ballot["replay_dir"]
+                self.assertEqual(digest(path), ballot["replay"]["outputs"])
+                self.assertTrue(path.is_dir())
+                original = path.parents[1] / "solve.sh"
+                self.assertEqual([e["command"] for e in reruns], [original.read_text()] * 3)
         actions = [e for e in events if e["stage"] == "solutions" and e["action"] == "result"]
         requests_before_execution = [
             e
@@ -78,9 +94,9 @@ class VotingTests(unittest.TestCase):
         first_edit = next(v["seq"] for v in votes if v["name"].startswith("dev-"))
         self.assertLess(max(e["seq"] for e in actions if e["label"].startswith("dev-")), first_edit)
         requests = [i for k, i in self.author.calls if k == "solution_judge"]
-        self.assertEqual(len(requests), 72)
+        self.assertEqual(len(requests), 48)
         self.assertEqual(requests[0]["artifacts"]["delay.txt"]["preview"], "10\n")
-        self.assertEqual(len({p for k, p in self.author.prompts if k == "solution_judge"}), 3)
+        self.assertEqual({p for k, p in self.author.prompts if k == "solution_judge"}, {SOLUTION_JUDGE})
         for request in requests:
             self.assertEqual(
                 set(request),
@@ -90,6 +106,7 @@ class VotingTests(unittest.TestCase):
                     "dependencies",
                     "base_image",
                     "judge_id",
+                    "replay",
                     "experiments",
                     "remaining",
                     "script",
@@ -98,18 +115,29 @@ class VotingTests(unittest.TestCase):
                     "output",
                 },
             )
+            self.assertEqual(set(request["replay"]), {"exit_code", "output", "outputs"})
             for record in request["experiments"]:
                 self.assertIn(f"# judge {request['judge_id']}", record["script"])
                 self.assertNotIn("status", record)
                 self.assertNotIn("reason", record)
             self.assertNotIn("Private method", json.dumps(request))
         repair = next(i for k, i in self.author.calls if k == "refinement")
-        self.assertEqual(set(repair["correct"]), {"trial-0-1", "trial-0-2", "dev-0-boundary_pass-delay"})
-        self.assertEqual(
-            set(repair["incorrect"]), {"nop", "dev-0-mutation-delay", "dev-0-boundary_fail-delay"}
-        )
+        self.assertEqual(set(repair["correct"]), {"trial-0-1", "trial-0-2"})
+        self.assertEqual(set(repair["incorrect"]), {"dev-0-mutation-delay"})
+        self.assertEqual([c["name"] for c in repair["controls"]], ["nop"])
         self.assertNotIn("held-", json.dumps(repair))
         self.assertEqual(self.ctx.holdout[0].parent, "trial-0-2")
+
+    def test_every_judge_covers_the_entire_solution_in_both_rounds(self):
+        self.author = Author()
+        result = self.generate(lambda inputs, answer: answer, "solutions")
+        self.assertEqual(result["result"], "draft", result)
+        self.assertEqual(len(self.ctx.rules), 2)
+        for case in self.ctx.candidates:
+            for ballot in case.vote["ballots"]:
+                self.assertEqual(ballot["labels"], case.expected)
+                self.assertEqual(set(ballot["evidence"]), set(self.ctx.rules))
+                self.assertEqual(ballot["replay"]["outputs"], case.outputs)
 
     def test_docker_copies_submission_outside_pristine_workspace(self):
         docker = Docker()

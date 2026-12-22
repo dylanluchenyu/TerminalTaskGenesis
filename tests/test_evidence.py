@@ -10,6 +10,7 @@ from unittest.mock import patch
 from test_pipeline import Author, FixtureRuntime
 
 from terminaltaskgenesis.agents.evaluation_refinement import summarize
+from terminaltaskgenesis.agents.planning import public_condition
 from terminaltaskgenesis.agents.prompts import FALSE_ACCEPT, FALSE_REJECT
 from terminaltaskgenesis.core import FAIL, PASS, UNKNOWN, verdict
 from terminaltaskgenesis.model import Model
@@ -17,7 +18,7 @@ from terminaltaskgenesis.pipeline import Pipeline
 
 
 class Bound(Author):
-    """v0 only recognizes integer syntax and forgets to enforce a maximum."""
+    """v0 compares correctly but misreads decimal and multi-digit artifacts."""
 
     def __init__(self):
         super().__init__()
@@ -31,16 +32,19 @@ class Bound(Author):
         self.probes = {"delay": 'cat "$1"'}
         self.references = {}
         self.fixture = {}
-        self.initial = {"delay": "test -f delay.txt && grep -Eq '^[0-9]+$' delay.txt"}
+        self.comparison = """awk -v v="$1" 'BEGIN {exit !(v <= 10.25)}'"""
+        self.initial = {"delay": "test -f delay.txt && grep -Eq '^[0-9]+$' delay.txt && cut -c1 delay.txt"}
         self.checks = {
             "delay": """test -f delay.txt && awk '
-            NR == 1 && $0 ~ /^-?[0-9]+([.][0-9]+)?$/ && $0+0 <= 10.25 {ok=1}
-            END {exit !(ok && NR==1)}
+            NR == 1 && $0 ~ /^-?[0-9]+([.][0-9]+)?$/ {value=$0}
+            END {if(NR != 1 || !length(value)) exit 1; print value}
             ' delay.txt"""
         }
 
     def __call__(self, role, prompt, inputs):
         data = super().__call__(role, prompt, inputs)
+        if role in ("verifier", "refinement"):
+            data["comparisons"] = {"delay": self.comparison}
         if role == "planning":
             data["task_specification"]["requirements"]["delay"].update(
                 operator="le", reference=10, tolerance=0.25, justification="Scheduler resolution is 250 ms"
@@ -56,13 +60,8 @@ class Bound(Author):
         return data
 
     def cases(self, split, index):
-        values = ("15", "10.25", "10.30") if split == "dev" else ("17", "10.24", "10.26")
-        return {
-            "delay": {
-                role: dict(edit=f"echo {value} > delay.txt", description=f"Set {value} seconds")
-                for role, value in zip(("mutation", "boundary_pass", "boundary_fail"), values)
-            }
-        }
+        value = "15" if split == "dev" else "17"
+        return {"delay": dict(edit=f"echo {value} > delay.txt", description=f"Set {value} seconds")}
 
 
 class MeasurementTests(unittest.TestCase):
@@ -81,7 +80,46 @@ class MeasurementTests(unittest.TestCase):
         self.ctx = pipeline.ctx
         return pipeline.run(retries)
 
-    def test_mixed_repair_and_unseen_bounds_through_model_transport(self):
+    def test_instruction_spells_out_the_effective_numeric_limits(self):
+        rule = dict(text="Delay in seconds", artifact="delay.txt", reference=1.5)
+        for op, tol, condition in [
+            ("le", 0, "value <= 1.5"),
+            ("ge", 0.1, "value >= 1.4"),
+            ("eq", 0.2, "1.3 <= value <= 1.7"),
+            ("eq", 0, "value = 1.5"),
+        ]:
+            with self.subTest(operator=op, tolerance=tol):
+                public = public_condition(dict(rule, operator=op, tolerance=tol))
+                self.assertIn(f"Pass if `{condition}`.", public)
+
+    def test_strict_instead_of_inclusive_comparison_stops_before_solving(self):
+        self.author.comparison = self.author.comparison.replace("<=", "<")
+        result = self.generate()
+        self.assertEqual(result["history"][0]["target"], "verifier")
+        self.assertEqual(result["history"][0]["rules"], ["delay"])
+        self.assertIn("Pass if `value <= 10.25`", self.ctx.instruction)
+        last = [e for e in self.ctx.history if e["action"] == "boundary_check"][-1]
+        self.assertEqual((last["value"], last["expected_exit"], last["exit_code"]), ("10.25", 0, 1))
+        self.assertFalse(
+            any(role in {"solution", "solution_judge", "cases"} for role, _ in self.author.calls)
+        )
+
+    def test_revision_cannot_change_the_public_cutoff(self):
+        def answer(role, prompt, inputs):
+            data = self.author(role, prompt, inputs)
+            if role == "refinement":
+                data["comparisons"]["delay"] = self.author.comparison.replace("10.25", "10.26")
+            return data
+
+        result = self.generate(answer)
+        self.assertEqual(result["history"][0]["target"], "refinement")
+        self.assertIn("10.26", result["history"][0]["reason"])
+        self.assertIs(self.ctx.grader, self.ctx.initial)
+        diff = json.loads((self.ctx.folder / "revision.json").read_text())["diff"]
+        self.assertIn("comparisons/delay", diff)
+        self.assertFalse((self.out / "accepted").exists())
+
+    def test_mixed_repair_and_unseen_mutations_through_model_transport(self):
         # Exercise real request rendering and parsing, replacing the HTTP service only.
         roles = iter(
             [
@@ -92,16 +130,17 @@ class MeasurementTests(unittest.TestCase):
                 *["solution"] * 7,
                 *["solution_judge"] * 30,
                 "cases",
-                *["solution_judge"] * 18,
+                *["solution_judge"] * 6,
                 "refinement",
                 *["solution_judge"] * 18,
                 "cases",
-                *["solution_judge"] * 18,
+                *["solution_judge"] * 6,
                 "judge",
             ]
         )
 
         judges = ("reader-a", "reader-b", "reader-c")
+        judge_messages = {name: [] for name in judges}
 
         def respond(req, timeout):
             role = next(roles)
@@ -120,8 +159,13 @@ class MeasurementTests(unittest.TestCase):
             self.assertNotIn("delay.txt", system["content"])
             inputs = json.loads(task["content"])
             if role == "solution_judge":
-                expected = judges[inputs["judge_id"] - 1]
-            self.assertEqual(body["model"], expected)
+                self.assertNotIn("judge_id", inputs)
+                self.assertNotIn("replay_dir", inputs)
+                judge_messages[body["model"]].append(body["messages"])
+                # The mock reviewer records its identity locally, outside the model prompt.
+                inputs["judge_id"] = judges.index(body["model"]) + 1
+            else:
+                self.assertEqual(body["model"], expected)
             data = self.author(role, system["content"], inputs)
             return io.BytesIO(json.dumps({"choices": [{"message": {"content": json.dumps(data)}}]}).encode())
 
@@ -129,12 +173,22 @@ class MeasurementTests(unittest.TestCase):
             result = self.generate(Model("writer", "reader", "http://localhost:4040/v1", judge_models=judges))
         self.assertEqual(result["result"], "accepted", result)
         self.assertIsNone(next(roles, None))
+        first, second, third = judge_messages.values()
+        self.assertTrue(first)
+        self.assertEqual(first[::2], second[::2])
+        self.assertEqual(first[::2], third[::2])
+        self.assertEqual(len({m[0]["content"] for calls in judge_messages.values() for m in calls}), 1)
         folder = self.ctx.folder
 
         def rows(name):
             report = json.loads((folder / name).read_text())
             return {r["name"]: r for r in report["cases"]}
 
+        for stage in ("verifier", "refinement", "validation"):
+            checks = [e for e in self.ctx.history if e["stage"] == stage and e["action"] == "boundary_check"]
+            self.assertEqual(
+                [(e["value"], e["exit_code"]) for e in checks], [("10.24", 0), ("10.25", 0), ("10.26", 1)]
+            )
         before, after = rows("before.json"), rows("after.json")
         names = ["trial-0-1", "trial-0-2", "trial-0-3"]
         self.assertEqual([before[n]["actual"]["delay"] for n in names], [True, False, True])
@@ -156,18 +210,13 @@ class MeasurementTests(unittest.TestCase):
             (folder / "instruction.md").read_text(), (self.out / "accepted/instruction.md").read_text()
         )
         held = rows("validation.json")
-        for role, value, decision in [("boundary_pass", "10.24", True), ("boundary_fail", "10.26", False)]:
-            row = held[f"held-0-{role}-delay"]
-            record = json.loads((self.out / row["evidence"]).read_text())["vote"]["ballots"][0][
-                "experiments"
-            ][0]
-            self.assertEqual(record["probe"]["output"], value)
-            self.assertEqual(record["probe"], record["repeat"])
-            self.assertIn("cat", record["script"])
-            self.assertEqual(row["actual"]["delay"], decision)
+        row = held["held-0-mutation-delay"]
+        record = json.loads((self.out / row["evidence"]).read_text())["vote"]["ballots"][0]["experiments"][0]
+        self.assertEqual(record["probe"]["output"], "17")
+        self.assertEqual(record["probe"], record["repeat"])
+        self.assertFalse(row["actual"]["delay"])
         repair_input = next(i for k, i in self.author.calls if k == "refinement")
-        self.assertNotIn("10.24", json.dumps(repair_input))
-        self.assertNotIn("10.26", json.dumps(repair_input))
+        self.assertNotIn("echo 17", json.dumps(repair_input))
         self.assertNotIn("audit", [role for role, _ in self.author.calls])
         self.assertFalse(held["nop-replay"]["actual"]["delay"])
         self.assertEqual(held["nop-replay"]["expected"]["delay"], FAIL)
@@ -178,7 +227,7 @@ class MeasurementTests(unittest.TestCase):
 
         def equivalent(split, index):
             data = original(split, index)
-            data["delay"]["mutation"]["edit"] = "echo 9 > delay.txt"
+            data["delay"]["edit"] = "echo 9 > delay.txt"
             return data
 
         self.author.cases = equivalent
@@ -207,6 +256,36 @@ class MeasurementTests(unittest.TestCase):
         record = self.first_probe()
         self.assertEqual(record["probe"], record["control"])
         self.assertIn("without any submission", record["error"])
+
+    def test_judges_distinguish_equivalent_conflicting_and_unavailable_replays(self):
+        script_under_test = self.author.solve
+
+        class Replays(FixtureRuntime):
+            def execute(self, image, script, **kwargs):
+                capture = kwargs.get("capture")
+                if capture and script == script_under_test:
+                    judge = capture.parent.name
+                    if judge == "judge-1":
+                        script = "echo 10.00 > delay.txt"
+                    elif judge == "judge-2":
+                        script = "echo 14 > delay.txt"
+                    elif judge == "judge-3":
+                        raise RuntimeError("replay unavailable")
+                return super().execute(image, script, **kwargs)
+
+        self.generate(runtime=Replays())
+        candidate = self.ctx.candidates[0]
+        self.assertEqual((candidate.artifacts / "delay.txt").read_text(), "10\n")
+        equivalent, conflicting, unavailable = candidate.vote["ballots"]
+        self.assertEqual(equivalent["status"], PASS)
+        evidence = equivalent["experiments"][0]
+        self.assertEqual(evidence["probe"]["output"], "10.00")
+        self.assertEqual(evidence["original"]["probe"]["output"], "10")
+        self.assertEqual(conflicting["status"], UNKNOWN)
+        self.assertIn("Conflicting evidence", conflicting["experiments"][0]["error"])
+        self.assertEqual(unavailable["status"], UNKNOWN)
+        self.assertEqual(unavailable["error"], "replay unavailable")
+        self.assertEqual(candidate.status, UNKNOWN)
 
     def test_conflicting_measurements_are_unknown(self):
         class Conflict(FixtureRuntime):
@@ -273,7 +352,7 @@ class MeasurementTests(unittest.TestCase):
             data = self.author(role, prompt, inputs)
             if role == "planning":
                 data["refined_rubric"]["delay"].update(
-                    reference=9.75, criterion="Private-only limit", boundary="Private-only cases"
+                    reference=9.75, criterion="Private-only limit", violation="Private-only violation"
                 )
             return data
 
@@ -284,7 +363,7 @@ class MeasurementTests(unittest.TestCase):
             if role in {"solution", "cases", "solution_judge"}:
                 self.assertNotIn("Private-only", json.dumps(inputs))
                 self.assertNotIn("9.75", json.dumps(inputs))
-                self.assertIn("<= 10, absolute tolerance 0.25", inputs["instruction"])
+                self.assertIn("Pass if `value <= 10.25`", inputs["instruction"])
         before = json.loads((folder / "before.json").read_text())
         self.assertFalse(before["discrepancies"])
         self.assertEqual(before["contract_gaps"]["changed_terms"]["delay"], ["criterion", "reference"])

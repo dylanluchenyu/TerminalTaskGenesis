@@ -1,10 +1,12 @@
 """Three independent reviews of one executed candidate. The runner owns the tally."""
 
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
-from ..core import FAIL, PASS, UNKNOWN, nonempty, verdict
+from .. import runtime
+from ..core import FAIL, PASS, UNKNOWN, digest, nonempty, verdict
 from .evidence import experiment, supported_status
-from .prompts import SOLUTION_JUDGES
+from .prompts import SOLUTION_JUDGE
 
 MAX_ROUNDS = 3
 
@@ -15,10 +17,19 @@ def ballot(ctx, judge_id, candidate, image, inputs):
     account = dict(judge_id=judge_id, model=model_names[judge_id - 1], experiments=experiments)
     unknown = dict.fromkeys(ctx.rules, UNKNOWN)
     try:
+        label = f"judge/{candidate.name}/{judge_id}"
+        artifacts = candidate.artifacts.parent / f"judge-{judge_id}" / "artifacts"
+        result = runtime.execute(
+            ctx, image, candidate.script, f"{label}/replay", capture=artifacts, outputs=ctx.artifacts
+        )
+        replay = dict(exit_code=result.code, output=result.output, outputs=digest(artifacts))
+        account.update(replay=replay, replay_dir=str(artifacts.relative_to(ctx.root)))
+
         for remaining in range(MAX_ROUNDS, -1, -1):
             answer = ctx.ask(
                 "solution_judge",
-                SOLUTION_JUDGES[judge_id - 1],
+                SOLUTION_JUDGE,
+                replay=replay,
                 judge_id=judge_id,
                 remaining=remaining,
                 experiments=list(experiments),
@@ -40,7 +51,17 @@ def ballot(ctx, judge_id, candidate, image, inputs):
             ):
                 raise ValueError("A run must name public requirement IDs")
             for key, request in requests.items():
-                record = experiment(ctx, image, candidate, judge_id, len(experiments) + 1, key, request)
+                index = len(experiments) + 1
+                record = experiment(ctx, image, artifacts, label, index, key, request)
+                if replay["outputs"] != candidate.outputs:
+                    # Different encodings can still satisfy the same public requirement.
+                    original = experiment(
+                        ctx, image, candidate.artifacts, f"{label}/original", index, key, request
+                    )
+                    record["original"] = original
+                    rule = ctx.requirements[key]
+                    if supported_status(rule, record) != supported_status(rule, original):
+                        record["error"] = "Conflicting evidence between submission and replay"
                 experiments.append(record)
 
         rules = answer["rules"]
@@ -73,7 +94,7 @@ def ballot(ctx, judge_id, candidate, image, inputs):
             evidence=evidence,
             status=verdict(labels),
         )
-    except (LookupError, ValueError, TypeError, RuntimeError, OSError) as exc:
+    except (LookupError, ValueError, TypeError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
         return dict(**account, labels=unknown, status=UNKNOWN, error=str(exc))
 
 

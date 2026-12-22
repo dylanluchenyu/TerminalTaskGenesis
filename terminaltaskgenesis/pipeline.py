@@ -59,13 +59,7 @@ class Pipeline:
                 ctx.stage = stage
                 ctx.event("start")
                 try:
-                    cached = (
-                        stage == "solutions"
-                        and start == "verifier"
-                        and len(ctx.valid_solutions) >= 2
-                        and any(c.role == "mutation" for c in ctx.candidates)
-                    )
-                    if cached:
+                    if stage == "solutions" and start == "verifier" and ctx.development:
                         ctx.event("reuse", submissions=[c.name for c in ctx.candidates])
                     else:
                         result = AGENTS[stage].run(ctx)

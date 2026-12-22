@@ -31,15 +31,15 @@ class FixtureRuntime:
                 assert not (app / "solution").exists()
             else:
                 shutil.copytree(submission, app)
-                assert script == "sh /tests/test.sh"
-                script = 'sh "$TEST_RUNNER"'
+                assert script == "sh /tests/test.sh" or script.startswith("sh /tests/comparisons/")
+                script = script.replace("/tests/", '"$TESTS_DIR"/')
             env = {
                 "APP_DIR": str(app),
                 "VERIFIER_LOG_DIR": str(logs),
                 "PATH": os.defpath,
             }
             if submission is not None:
-                env.update(TEST_RUNNER=str(image / "test.sh"), TESTS_DIR=str(image))
+                env.update(TESTS_DIR=str(image))
             if experiment is not None:
                 assert submission is None
                 env["SUBMISSION"] = str(shutil.copytree(experiment, Path(tmp) / "submission"))
@@ -56,7 +56,7 @@ class FixtureRuntime:
                         shutil.copytree(source, dest)
                     elif source.exists():
                         shutil.copyfile(source, dest)
-            if submission is not None and proc.returncode == 0:
+            if script == 'sh "$TESTS_DIR"/test.sh' and proc.returncode == 0:
                 assert (logs / "reward.txt").read_text().strip() in ("0", "1")
             return Result(proc.returncode, proc.stdout + proc.stderr)
 
@@ -136,7 +136,6 @@ class Author:
                         "violation": self.edges[k],
                         "criterion": text,
                         "check": f"Private method for {k}",
-                        "boundary": self.edges[k],
                     }
                     for k, text in self.rules.items()
                 },
@@ -151,10 +150,9 @@ class Author:
                 reasons={k: f"Measure {v}" for k, v in self.rules.items()},
                 rubric_updates={
                     k: dict(
-                        check=f"Check {v} on both sides of the boundary",
+                        check=f"Verify {v} against the original input",
                         observable=v,
                         violation=self.edges[k],
-                        boundary=self.edges[k],
                     )
                     for k, v in self.rules.items()
                 },
@@ -191,26 +189,17 @@ class Author:
                 )
             return {"rules": votes}
         if role == "cases":
-            return {"cases": self.cases(inputs["split"], inputs["round"])}
+            cases = self.cases(inputs["split"], inputs["round"])
+            return {"cases": {k: cases[k] for k in inputs["targets"]}}
         if role == "judge":
             return {"issues": []}
         raise AssertionError(role)
 
     def cases(self, split, index):
         n = index + (2 if split == "held" else 1)
-        spaces = " " * n
-        off = 4 if split == "dev" else 2
         return {
-            "colors": {
-                "mutation": dict(edit=f"echo noise{n} >>out/colors", description="Invent a record"),
-                "boundary_pass": dict(edit="echo >>out/colors\n" * n, description="Extra blank lines"),
-                "boundary_fail": dict(edit=f"echo '{spaces}' >>out/colors", description="Nonempty line"),
-            },
-            "count": {
-                "mutation": dict(edit=f"echo {n + 5} >out/count", description="Double count records"),
-                "boundary_pass": dict(edit=f"echo '{spaces}3 ' >out/count", description="Padded number"),
-                "boundary_fail": dict(edit=f"echo '{spaces}{off}' >out/count", description="Off by one"),
-            },
+            "colors": dict(edit=f"echo noise{n} >>out/colors", description="Invent a record"),
+            "count": dict(edit=f"echo {n + 5} >out/count", description="Double count records"),
         }
 
 
@@ -242,22 +231,7 @@ SH"""
 
     def cases(self, split, index):
         extra = "x" if split == "dev" else "y"
-        edit = 'if [ "${#1}" -eq 1 ]; then echo "%s"; exit; fi'
-
-        def prepend(line):
-            return f"(echo '{line}'; cat scripts/title.sh) >tmp && mv tmp scripts/title.sh"
-
-        return {
-            "upper": {
-                "mutation": dict(edit=f"echo 'echo {extra}' >>scripts/title.sh", description="Spurious line"),
-                "boundary_pass": dict(
-                    edit=prepend('test -n "$1" || exit 1'), description="Accept length one"
-                ),
-                "boundary_fail": dict(
-                    edit=prepend(edit % extra), description="Mishandle single-letter names"
-                ),
-            }
-        }
+        return {"upper": dict(edit=f"echo 'echo {extra}' >>scripts/title.sh", description="Spurious line")}
 
 
 class PipelineTests(unittest.TestCase):
@@ -313,8 +287,8 @@ class PipelineTests(unittest.TestCase):
             )
             self.assertEqual(t["files"], self.author.files)
         report = json.loads((self.out / "attempt-00/validation.json").read_text())
-        self.assertEqual(report["held_out"]["invalid"], 4)
-        self.assertEqual(report["held_out"]["valid"], 2)
+        self.assertEqual(report["held_out"]["invalid"], 2)
+        self.assertEqual(report["held_out"]["valid"], 0)
         self.assertEqual(report["discrepancies"], [])
         self.assertEqual(report["grading_passes"], 2)
 
@@ -335,7 +309,7 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(entry["from"], ["R1"])
             self.assertIn(entry["criterion"], verifier["instruction"])
             self.assertNotIn(entry["check"], verifier["instruction"])
-            self.assertNotIn(entry["boundary"], verifier["instruction"])
+            self.assertNotIn(entry["violation"], verifier["instruction"])
 
     def test_missing_and_extra_draft_rules_do_not_define_solution_labels(self):
         base = self.author
@@ -391,44 +365,147 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([item["target"] for item in result["history"]], ["research", "planning"])
         self.assertEqual(result["result"], "archived")
 
-    def test_mutations_boundary_pairs_and_judge_coverage(self):
+    def test_mutations_and_judge_coverage(self):
         from terminaltaskgenesis.agents.trajectory_judge import decide
 
         self.assertEqual(self.generate()["result"], "accepted")
         ctx = self.pipeline.ctx
-        for split, cases, parent in [
-            ("dev", [c for c in ctx.candidates if c.parent], ctx.valid_solutions[0]),
-            ("held", ctx.holdout, ctx.valid_solutions[1]),
+        for split, cases in [
+            ("dev", [c for c in ctx.candidates if c.parent]),
+            ("held", ctx.holdout),
         ]:
-            for key in ctx.rules:
-                group = {c.role: c for c in cases if c.rule == key}
-                self.assertEqual(set(group), {"mutation", "boundary_pass", "boundary_fail"})
-                self.assertNotEqual(group["mutation"].outputs, group["boundary_fail"].outputs)
-                for role, case in group.items():
-                    self.assertEqual((case.parent, case.split), (parent.name, split))
-                    self.assertIn(parent.script, case.script)
-                    self.assertTrue(case.script.endswith(case.edit + "\n"))
-                    self.assertEqual(case.expected[key], PASS if role == "boundary_pass" else FAIL)
-                    self.assertEqual(case.exit_code, 0)
-        dev, held = [i for k, i in self.author.calls if k == "cases"]
-        for request in (dev, held):
+            self.assertEqual({c.parent for c in cases}, {s.name for s in ctx.valid_solutions})
+            self.assertEqual(len(cases), len(ctx.rules))
+            self.assertEqual({c.rule for c in cases}, set(ctx.rules))
+            for case in cases:
+                self.assertEqual(case.role, "mutation")
+                parent = next(s for s in ctx.valid_solutions if s.name == case.parent)
+                self.assertEqual(case.split, split)
+                self.assertIn(parent.script, case.script)
+                self.assertTrue(case.script.endswith(case.edit + "\n"))
+                self.assertEqual(case.expected[case.rule], FAIL)
+                self.assertEqual(case.exit_code, 0)
+        requests = [i for k, i in self.author.calls if k == "cases"]
+        self.assertEqual(len(requests), 4)
+        for request in requests:
             self.assertNotIn("boundaries", request)
             self.assertNotIn("criteria", request)
             self.assertNotIn("feedback", request)
         report = json.loads((ctx.folder / "validation.json").read_text())
-        report["cases"] = [r for r in report["cases"] if r["name"] != "held-0-boundary_fail-colors"]
+        report["cases"] = [r for r in report["cases"] if r["name"] != "held-0-mutation-colors"]
         self.assertEqual(decide(report, [], ctx.rules)["decision"], "retry")
 
-    def test_unconfirmed_mutation_and_wrong_boundary_label_stop_refinement(self):
+    def test_mixed_batch_preserves_alternatives_and_hands_off_only_confirmed_labels(self):
+        base = self.author
+        base.initial = {**base.checks, "count": "exit 0"}
+
+        def answer(role, prompt, inputs):
+            data = base(role, prompt, inputs)
+            if role == "solution_judge" and inputs["script"] == "exit 1" and "rules" in data:
+                for item in data["rules"].values():
+                    item.update(status="UNKNOWN", reason="Inconclusive execution")
+            if role == "cases" and inputs["round"] == 0 and "colors" in inputs["targets"]:
+                data["cases"]["colors"]["edit"] = "echo >>out/colors"
+            return data
+
+        self.author = answer
+        result = self.generate(1)
+        self.assertEqual(result["result"], "accepted", result)
+        requests = [i for role, i in base.calls if role == "cases" and i["split"] == "dev"]
+        self.assertEqual(
+            [(i["round"], i["targets"]) for i in requests], [(0, ["colors"]), (0, ["count"]), (1, ["colors"])]
+        )
+        self.assertNotEqual(requests[0]["parent"], requests[1]["parent"])
+        self.assertNotEqual(requests[0]["parent"], requests[2]["parent"])
+        self.assertFalse(any(e["attempt"] and e.get("role") == "solution" for e in self.events))
+
+        ctx = self.pipeline.ctx
+        groups = json.loads((ctx.folder / "labeled_submissions.json").read_text())
+        ids = {key: {s["name"] for s in items} for key, items in groups.items()}
+        self.assertEqual(ids["positive"], {"trial-0-1", "trial-0-2", "dev-0-mutation-colors"})
+        self.assertEqual(ids["negative"], {"trial-0-3", "dev-0-mutation-count", "dev-1-mutation-colors"})
+        self.assertEqual(ids["uncertain"], {"trial-0-4"})
+        self.assertEqual(ids["controls"], {"nop"})
+        for group in groups.values():
+            for case in group:
+                self.assertEqual(case["split"], "dev")
+                self.assertEqual(case, json.loads((self.out / case["evidence_path"]).read_text()))
+                self.assertEqual(case["script"], (self.out / case["script_path"]).read_text())
+                self.assertEqual(digest(self.out / case["artifact_dir"]), case["outputs"])
+                self.assertIn("output", case)
+                self.assertEqual(len(case["vote"]["ballots"]), 3)
+
+        repair = next(i for role, i in base.calls if role == "refinement")
+        confirmed = groups["positive"] + groups["negative"]
+        self.assertCountEqual(repair["submissions"], confirmed)
+        self.assertEqual(repair["controls"], groups["controls"])
+        self.assertNotIn("trial-0-4", json.dumps(repair))
+        self.assertNotIn("held-", json.dumps(repair))
+        for filename in ("before.json", "after.json", "validation.json"):
+            report = json.loads((ctx.folder / filename).read_text())
+            rows = {r["name"]: r["expected"] for r in report["cases"]}
+            self.assertNotIn("trial-0-4", rows)
+            for c in confirmed:
+                self.assertEqual(rows[c["name"]], c["expected"])
+
+    def test_uncertain_edit_does_not_skip_other_reviews_or_leak_into_refinement(self):
+        base = self.author
+        base.initial = {**base.checks, "count": "exit 0"}
+
+        def answer(role, prompt, inputs):
+            data = base(role, prompt, inputs)
+            if role == "solution_judge" and "echo noise1" in inputs["script"] and "rules" in data:
+                data["rules"]["colors"]["status"] = "UNKNOWN"
+            return data
+
+        self.author = answer
+        result = self.generate(1)
+        self.assertEqual(result["result"], "accepted", result)
+        ctx = self.pipeline.ctx
+        groups = json.loads((ctx.folder / "labeled_submissions.json").read_text())
+        self.assertEqual([c["name"] for c in groups["uncertain"]], ["dev-0-mutation-colors"])
+        self.assertIn("dev-0-mutation-count", {c["name"] for c in groups["negative"]})
+        repair = next(i for role, i in base.calls if role == "refinement")
+        self.assertNotIn("dev-0-mutation-colors", json.dumps(repair))
+        self.assertNotIn("echo noise1", json.dumps(repair))
+        self.assertNotIn("dev-1-mutation-count", json.dumps(repair))
+        self.assertIn("dev-1-mutation-colors", repair["incorrect"])
+
+    def test_partial_holdout_retries_only_missing_target_without_reopening_development(self):
         base = self.author
 
         def answer(role, prompt, inputs):
             data = base(role, prompt, inputs)
-            if role == "cases":
+            if role == "cases" and inputs["split"] == "held" and inputs["round"] == 0:
+                if "colors" in inputs["targets"]:
+                    data["cases"]["colors"]["edit"] = "echo >>out/colors"
+            return data
+
+        self.author = answer
+        result = self.generate(1)
+        self.assertEqual(result["result"], "accepted", result)
+        self.assertEqual(result["history"][0]["target"], "validation")
+        requests = [i["targets"] for k, i in base.calls if k == "cases" and i["split"] == "held"]
+        self.assertEqual(requests, [["colors"], ["count"], ["colors"]])
+        self.assertEqual(sum(e["action"] == "labeled_submissions" for e in self.events), 1)
+        ctx = self.pipeline.ctx
+        self.assertEqual(
+            {c.name for c in ctx.holdout},
+            {"held-0-mutation-colors", "held-0-mutation-count", "held-1-mutation-colors"},
+        )
+        self.assertNotIn("held-", (self.out / "attempt-00/labeled_submissions.json").read_text())
+        self.assertFalse(any(c.split == "held" for c in ctx.development))
+
+    def test_unconfirmed_and_mistargeted_mutations_stop_refinement(self):
+        base = self.author
+
+        def answer(role, prompt, inputs):
+            data = base(role, prompt, inputs)
+            if role == "cases" and "colors" in inputs["targets"]:
                 if inputs["round"] == 0:
-                    data["cases"]["colors"]["mutation"]["edit"] = ":"
+                    data["cases"]["colors"]["edit"] = ":"
                 else:
-                    data["cases"]["colors"]["boundary_pass"]["edit"] = "echo bad >>out/colors"
+                    data["cases"]["colors"]["edit"] = "echo 99 >out/count"
             return data
 
         self.author = answer
@@ -446,6 +523,8 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("tr a-z", (task / "solution/solve.sh").read_text())
 
     def test_refinement_sees_failed_trials_without_held_out_cases(self):
+        # Keep the valid blank line on the colors parent so the count mutant isolates the false accept.
+        self.author.solve += "\necho >>out/colors"
         self.author.initial = {
             "colors": 'test -f out/colors && cmp -s out/colors "$TESTS_DIR/fixtures/colors"',
             "count": "exit 0",
@@ -460,7 +539,7 @@ class PipelineTests(unittest.TestCase):
 
         diagnosis = request["diagnosis"]
         self.assertIn("dev-0-mutation-count", diagnosis["false_positives"])
-        self.assertIn("dev-0-boundary_pass-colors", diagnosis["false_negatives"])
+        self.assertIn("trial-0-1", diagnosis["false_negatives"])
         self.assertNotIn("nop", diagnosis["false_positives"])
         self.assertIn("nop", diagnosis["rule_errors"]["count"]["false_positives"])
         after = json.loads((self.out / "attempt-00/after.json").read_text())
@@ -529,7 +608,7 @@ class PipelineTests(unittest.TestCase):
             [c["name"] for c in followup["submissions"] if c["split"] == "regression"],
             ["held-0-mutation-count"],
         )
-        self.assertNotIn("held-0-boundary_pass-colors", json.dumps(followup))
+        self.assertNotIn("held-0-mutation-colors", json.dumps(followup))
         self.assertTrue(any(e["action"] == "revision" for e in followup["previous_refinements"]))
         self.assertEqual({c.split for c in ctx.regressions}, {"regression"})
         self.assertTrue({c.name for c in ctx.holdout}.isdisjoint(c.name for c in ctx.regressions))

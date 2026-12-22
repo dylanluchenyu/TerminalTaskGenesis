@@ -84,10 +84,16 @@ class Submission:
     description: str = ""
     edit: str = ""
     vote: dict = field(default_factory=dict)
+    output: str = ""
+    artifact_dir: str = ""
+
+    @property
+    def status(self):
+        return self.vote.get("status", UNKNOWN)
 
     @property
     def valid(self):
-        return verdict(self.expected) == PASS and self.vote.get("status") == PASS
+        return verdict(self.expected) == PASS and self.status == PASS
 
     def evidence(self):
         return dict(
@@ -100,7 +106,11 @@ class Submission:
             edit=self.edit,
             script=self.script,
             expected=self.expected,
-            status=self.vote.get("status", verdict(self.expected)),
+            status=self.status,
+            output=self.output,
+            artifact_dir=self.artifact_dir,
+            script_path=str(Path(self.artifact_dir).parent / "solve.sh"),
+            evidence_path=str(Path(self.artifact_dir).parent / "submission.json"),
             vote=self.vote,
             outputs=self.outputs,
             exit_code=self.exit_code,
@@ -141,6 +151,8 @@ class Run:
     initial: Suite = None
     grader: Suite = None
     candidates: list = field(default_factory=list)
+    development: tuple = ()
+    extra_target: str = ""
     regressions: list = field(default_factory=list)
     holdout: list = field(default_factory=list)
     seen_holdouts: list = field(default_factory=list)
@@ -170,6 +182,14 @@ class Run:
     @property
     def artifacts(self):
         return list(self.plan["task_specification"]["artifacts"])
+
+    def reset_submissions(self):
+        self.candidates.clear()
+        self.development = ()
+        self.extra_target = ""
+        self.regressions.clear()
+        self.holdout.clear()
+        self.seen_holdouts.clear()
 
     @property
     def valid_solutions(self):

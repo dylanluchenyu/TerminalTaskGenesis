@@ -3,9 +3,11 @@
 import re
 import shutil
 import subprocess
+from decimal import Decimal
 
 from .. import runtime
 from ..core import Problem, Suite, nonempty, require, write_files
+from .planning import accepts_number, number, numeric_limits
 from .prompts import WRITE
 
 
@@ -24,7 +26,19 @@ for id in """
         + " ".join(rules)
         + r"""; do
     rc=0
-    sh "$TESTS_DIR/checks/$id.sh" > "$logs/$id.log" 2>&1 || rc=$?
+    check="$TESTS_DIR/checks/$id.sh"
+    compare="$TESTS_DIR/comparisons/$id.sh"
+    if [ -f "$compare" ]; then
+        value=$(sh "$check" 2>"$logs/$id.log") || rc=$?
+        if [ "$rc" -eq 0 ] && [ -z "$value" ]; then
+            echo "Missing numeric measurement" >> "$logs/$id.log"
+            rc=2
+        elif [ "$rc" -eq 0 ]; then
+            sh "$compare" "$value" >> "$logs/$id.log" 2>&1 || rc=$?
+        fi
+    else
+        sh "$check" > "$logs/$id.log" 2>&1 || rc=$?
+    fi
     case "$rc" in
         0) ;;
         1) reward=0 ;;
@@ -52,6 +66,16 @@ def compile_suite(ctx, spec, label):
         if label == "initial"
         else "Expected one script per public requirement",
     )
+    comparisons = spec.get("comparisons", {})
+    numeric = {k for k, rule in ctx.requirements.items() if number(rule.get("reference"))}
+    require(
+        isinstance(comparisons, dict)
+        and comparisons.keys() == numeric
+        and numeric <= spec["checks"].keys()
+        and all(nonempty(s) for s in comparisons.values()),
+        ctx.stage,
+        f"Provide a measurement and a comparison script for each public numeric target: {sorted(numeric)}",
+    )
     fixtures = spec.get("fixtures", {})
     require(
         isinstance(fixtures, dict) and all(isinstance(value, str) for value in fixtures.values()),
@@ -60,6 +84,8 @@ def compile_suite(ctx, spec, label):
     )
     folder = ctx.folder / label
     write_files(folder / "checks", {name + ".sh": body for name, body in spec["checks"].items()})
+    if comparisons:
+        write_files(folder / "comparisons", {name + ".sh": body for name, body in comparisons.items()})
     write_files(folder / "fixtures", fixtures)
     shutil.copytree(ctx.environment / "workspace", folder / "inputs")
     (folder / "Dockerfile").write_text(runtime.dockerfile(ctx.workspace, private=True))
@@ -67,6 +93,49 @@ def compile_suite(ctx, spec, label):
     runner.write_text(wrapper(spec["checks"]))
     runner.chmod(0o755)
     return Suite(spec, runtime.build(ctx, folder, label), folder)
+
+
+def boundary_values(rule):
+    """Probe inclusive limits and nearby values without running a timed submission."""
+    low, high = numeric_limits(rule)
+    places = min(x.as_tuple().exponent for x in (low, high) if x is not None)
+    step = Decimal(1).scaleb(min(-2, places) if places < 0 else 0)
+    if low is None:
+        return [high - step, high, high + step]
+    if high is None:
+        return [low - step, low, low + step]
+    return sorted({low - step, low, Decimal(str(rule["reference"])), high, high + step})
+
+
+def check_boundaries(ctx, suite, target):
+    """Exercise the same comparison scripts used by test.sh, independently of measurement."""
+    for key in suite.files.get("comparisons", {}):
+        rule = ctx.requirements[key]
+        empty = ctx.folder / "empty"
+        empty.mkdir(exist_ok=True)
+        for point in boundary_values(rule):
+            value = format(point, "f")
+            expected = 0 if accepts_number(rule, point) else 1
+            result = runtime.execute(
+                ctx,
+                suite.image,
+                f"sh /tests/comparisons/{key}.sh {value}",
+                f"boundary/{key}/{value}",
+                submission=empty,
+            )
+            ctx.event(
+                "boundary_check",
+                rule=key,
+                value=value,
+                expected_exit=expected,
+                exit_code=result.code,
+                target=target,
+            )
+            require(
+                result.code == expected,
+                target,
+                f"{key} comparison at {value}: expected exit {expected}, got {result.code}. {result.output}",
+            )
 
 
 def grade(ctx, suite, artifact_dir, name, target="verifier"):
@@ -108,6 +177,7 @@ class InitialVerifier:
         ctx.initial = compile_suite(ctx, spec, "initial")
         ctx.grader = ctx.initial
         ctx.final_rubric = {}
+        check_boundaries(ctx, ctx.initial, "verifier")
         ctx.event(
             "initial_verifier", rules=list(spec["checks"]), path=str(ctx.initial.folder.relative_to(ctx.root))
         )
