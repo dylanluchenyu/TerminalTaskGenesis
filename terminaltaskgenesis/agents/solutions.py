@@ -1,31 +1,12 @@
-"""Blind terminal attempts followed by mutations and boundary cases of verified solutions."""
+"""Execute blind solutions, vote, then execute and vote on edits of accepted parents."""
 
 from .. import runtime
-from ..core import Submission, digest, require, save
-from .initial_verifier import grade
-
-SOLVE = """Work in a fresh terminal on the supplied task. Use the assigned approach. You only
-have the public starting workspace and your own command results. Return
-{"script":"complete POSIX sh commands","done":false}. You may inspect the project, run tools,
-edit files and check your work. Each turn starts clean in /app. When ready return done=true with
-the full replayable script that creates the required deliverables from scratch. Do not use
-network or private tests. Use relative paths. At the final turn submit the complete script."""
+from ..core import FAIL, UNKNOWN, Problem, Submission, digest, nonempty, require, save
+from .evidence import collect, require_resolved
+from .prompts import CASES, SOLVE
+from .voting import review
 
 CASE_ROLES = ("mutation", "boundary_pass", "boundary_fail")
-
-CASES = """Create test cases for EACH rule from the supplied independently verified parent solution.
-Return {"cases":{"rule_id":{
-"mutation":{"edit":"sh commands","description":"plausible specific mistake"},
-"boundary_pass":{"edit":"sh commands","description":"why this edge is allowed"},
-"boundary_fail":{"edit":"sh commands","description":"why the nearby edge violates the rule"}}}}.
-Each edit runs separately at /app AFTER the parent has run in a clean workspace. Make a small
-change to submitted artifacts only. Do not rewrite the whole solution, omit all outputs, or
-simulate failure through exit status. Exit 0. Keep other rules satisfied where possible.
-Make the two failing artifacts distinct. For an exact answer, a passing edge can reconstruct
-the same bytes in another valid way. Use the boundary plan when supplied.
-For dev use common mistakes. For held derive independent edge cases from the public rules,
-using fresh, subtler edits and varying them by round.
-You have no access to either grading implementation."""
 
 STRATEGIES = (
     "direct implementation",
@@ -59,23 +40,47 @@ def execute_script(ctx, name, script, image=None):
 
 
 def label(ctx, name, script, result, folder, role, **details):
-    expected = grade(ctx, ctx.audit, folder, "audit/" + name)
-    candidate = Submission(name, script, folder, expected, digest(folder), result.code, role, **details)
+    observations = collect(ctx, folder, name)
+    expected = {k: v["status"] for k, v in observations.items()}
+    candidate = Submission(
+        name,
+        script,
+        folder,
+        expected,
+        digest(folder),
+        result.code,
+        role,
+        observations=observations,
+        **details,
+    )
+    # Controls and clean replays only remeasure the previously agreed contract.
+    if role not in ("nop", "replay") and UNKNOWN not in expected.values():
+        candidate.vote = review(ctx, candidate, result, public(ctx))
+        candidate.expected = dict(candidate.vote["rules"])
+        for rule in candidate.vote["disputed"]:
+            candidate.expected[rule] = UNKNOWN
     save(folder.parent / "submission.json", candidate.evidence())
     ctx.event(
         "submission",
         name=name,
         role=role,
         **details,
-        expected=expected,
+        expected=candidate.expected,
+        observations=observations,
         exit_code=result.code,
         artifacts=str(folder.relative_to(ctx.root)),
     )
+    require_resolved(ctx, candidate)
+    if candidate.vote.get("status") == UNKNOWN:
+        disputed = candidate.vote["disputed"]
+        reason = f"unresolved rules {disputed}" if disputed else "no consistent whole-submission majority"
+        raise Problem(
+            "solutions", f"Inconclusive vote on {name}: {reason}. Review the observations and retry."
+        )
     return candidate
 
 
-def generate_cases(ctx, split, image=None):
-    parent = ctx.valid_solutions[0 if split == "dev" else 1]
+def execute_edits(ctx, parent, split, image):
     edits = ctx.ask(
         "cases",
         CASES,
@@ -85,87 +90,157 @@ def generate_cases(ctx, split, image=None):
         boundaries={key: item["boundary"] for key, item in ctx.rubric.items()} if split == "dev" else None,
         split=split,
         round=ctx.attempt,
-        feedback=ctx.repair_reason,
+        feedback=ctx.repair_reason if split == "dev" else None,
     )["cases"]
-    require(set(edits) == set(ctx.rules), "solutions", "Missing cases for a rubric rule")
-    cases = []
+    require(
+        isinstance(edits, dict) and set(edits) == set(ctx.rules),
+        "solutions",
+        "Missing cases for a rubric rule",
+    )
+    executed = []
     for rule in ctx.rules:
         require(set(edits[rule]) == set(CASE_ROLES), "solutions", f"Incomplete cases for {rule}")
-        wrong_outputs = []
         for role in CASE_ROLES:
             edit = edits[rule][role]
             name = f"{split}-{ctx.attempt}-{role}-{rule}"
             require(
-                edit["edit"].strip() and edit["description"].strip(), "solutions", f"Empty edit for {name}"
+                nonempty(edit["edit"]) and nonempty(edit["description"]),
+                "solutions",
+                f"Empty edit for {name}",
             )
             # The subshell keeps cwd changes and exit in the parent from swallowing the edit.
             script = f"(\n{parent.script}\n)\n{edit['edit']}\n"
             result, folder = execute_script(ctx, name, script, image)
-            case = label(
-                ctx,
-                name,
-                script,
-                result,
-                folder,
-                role,
-                split=split,
-                parent=parent.name,
-                rule=rule,
-                description=edit["description"],
-                edit=edit["edit"],
+            executed.append((name, script, result, folder, role, rule, edit))
+    return executed
+
+
+def generate_cases(ctx, split, image=None):
+    parent = ctx.valid_solutions[0 if split == "dev" else 1]
+    executed = execute_edits(ctx, parent, split, image)
+    cases = []
+    for name, script, result, folder, role, rule, edit in executed:
+        case = label(
+            ctx,
+            name,
+            script,
+            result,
+            folder,
+            role,
+            split=split,
+            parent=parent.name,
+            rule=rule,
+            description=edit["description"],
+            edit=edit["edit"],
+        )
+        if role != "boundary_pass" and result.code == 0 and case.valid:
+            ctx.event("equivalent", name=name, rule=rule, parent=parent.name)
+            if split == "dev" and case.outputs != parent.outputs:
+                case.role = "alternative"
+                save(folder.parent / "submission.json", case.evidence())
+                ctx.candidates.append(case)
+            raise Problem(
+                "solutions", f"{name} preserves all requirements. Generate a real violation of {rule}."
             )
-            if role == "boundary_pass":
-                matches = case.valid
-            else:
-                matches = (
-                    case.outputs
-                    and case.outputs != parent.outputs
-                    and case.outputs not in wrong_outputs
-                    and not case.expected[rule]
-                )
-                wrong_outputs.append(case.outputs)
-            require(
-                result.code == 0 and matches,
-                "solutions",
-                f"{name} must produce distinct targeted errors or a passing edge confirmed by audit",
+        if role == "boundary_pass":
+            matches = case.valid
+        else:
+            matches = (
+                case.outputs
+                and case.outputs != parent.outputs
+                and not any(c.rule == rule and not c.valid and c.outputs == case.outputs for c in cases)
+                and case.expected[rule] == FAIL
             )
-            cases.append(case)
+        require(
+            result.code == 0 and matches,
+            "solutions",
+            f"{name} needs a distinct targeted violation or a passing edge confirmed by vote and measurement",
+        )
+        cases.append(case)
+    ctx.event(
+        "case_set",
+        split=split,
+        parent=parent.name,
+        correct=[c.name for c in cases if c.valid],
+        incorrect=[c.name for c in cases if not c.valid],
+    )
     return cases
+
+
+def execute_trials(ctx):
+    """Finish the independent attempts before any judge sees this round's work."""
+    offset = ctx.attempt * ctx.solutions
+    active = {}
+    for index in range(offset, offset + ctx.solutions):
+        name = f"trial-{ctx.attempt}-{index - offset + 1}"
+        strategy = STRATEGIES[index % len(STRATEGIES)]
+        active[index] = (name, strategy, [])
+        ctx.event("trial", trial=name, approach=strategy)
+
+    finished = {}
+    for remaining in range(ctx.steps, 0, -1):
+        # Generate the whole round before executing it. Only unfinished attempts get another turn.
+        proposals = {}
+        for index, (name, strategy, observations) in active.items():
+            try:
+                answer = ctx.ask(
+                    "solution",
+                    SOLVE,
+                    **public(ctx),
+                    approach=strategy,
+                    trial=index + 1,
+                    remaining=remaining,
+                    observations=list(observations),
+                )
+                if not nonempty(answer["script"]) or type(answer["done"]) is not bool:
+                    raise ValueError("A solution requires a script and boolean done")
+                proposals[index] = (answer["script"], answer["done"])
+            except (KeyError, ValueError, RuntimeError, OSError) as exc:
+                ctx.event("trial_error", trial=name, reason=str(exc))
+        pending = {}
+        for index, (script, done) in proposals.items():
+            name, strategy, observations = active[index]
+            try:
+                result, folder = execute_script(ctx, f"{name}/step-{len(observations) + 1}", script)
+            except (RuntimeError, OSError) as exc:
+                ctx.event("trial_error", trial=name, reason=str(exc))
+                continue
+            if remaining == 1 or (done and not result.code):
+                finished[index] = (name, script, result, folder, strategy)
+            else:
+                observations.append(dict(script=script, exit_code=result.code, output=result.output))
+                pending[index] = active[index]
+        active = pending
+        if not active:
+            break
+
+    seen = {c.script.strip() for c in ctx.candidates if c.role == "solution"}
+    for index in sorted(finished):
+        name, script, *_ = finished[index]
+        if script.strip() in seen:
+            ctx.event("duplicate", trial=name)
+            continue
+        seen.add(script.strip())
+        yield finished[index]
 
 
 class SolutionAgents:
     def run(self, ctx):
-        for n in range(ctx.solutions):
-            index = ctx.attempt * ctx.solutions + n
-            strategy = STRATEGIES[index % len(STRATEGIES)]
-            name = f"trial-{ctx.attempt}-{n + 1}"
-            ctx.event("trial", trial=name, approach=strategy)
-            observations = []
-            try:
-                for turn in range(ctx.steps):
-                    answer = ctx.ask(
-                        "solution",
-                        SOLVE,
-                        **public(ctx),
-                        approach=strategy,
-                        trial=index + 1,
-                        remaining=ctx.steps - turn,
-                        observations=observations,
-                    )
-                    script = answer["script"]
-                    step = f"{name}/step-{turn + 1}"
-                    result, folder = execute_script(ctx, step, script)
-                    observations.append(dict(script=script, exit_code=result.code, output=result.output))
-                    if answer["done"] and not result.code:
-                        break
-                if any(c.script.strip() == script.strip() for c in ctx.candidates):
-                    ctx.event("duplicate", trial=name)
-                    continue
-                ctx.candidates.append(
-                    label(ctx, name, script, result, folder, "solution", description=strategy)
-                )
-            except (KeyError, ValueError, RuntimeError, OSError) as exc:
-                ctx.event("trial_error", trial=name, reason=str(exc))
+        for name, script, result, folder, strategy in execute_trials(ctx):
+            ctx.candidates.append(label(ctx, name, script, result, folder, "solution", description=strategy))
+        trials = [c for c in ctx.candidates if c.role == "solution"]
+        ctx.event(
+            "solution_set",
+            requested=ctx.solutions,
+            distinct=len(trials),
+            correct=[c.name for c in ctx.valid_solutions],
+            incorrect=[c.name for c in trials if not c.valid],
+        )
+        require(
+            len(trials) >= ctx.solutions,
+            "solutions",
+            f"Only {len(trials)} distinct submissions for {ctx.solutions} requested attempts",
+        )
         require(
             len(ctx.valid_solutions) >= 2,
             "solutions",
@@ -175,7 +250,9 @@ class SolutionAgents:
             result, folder = execute_script(ctx, "nop", ":")
             nop = label(ctx, "nop", ":", result, folder, "nop")
             require(
-                not nop.valid, "planning", "The starting state already satisfies all audited requirements"
+                FAIL in nop.expected.values(),
+                "planning",
+                "The starting state already satisfies all audited requirements",
             )
             ctx.candidates.append(nop)
         ctx.candidates = [c for c in ctx.candidates if c.role not in CASE_ROLES]

@@ -1,17 +1,18 @@
 """Rebuild frozen files, replay solutions and evaluate unseen submissions twice."""
 
 from .. import runtime
-from ..core import Problem, Suite, digest, require, save
+from ..core import FAIL, Problem, Suite, digest, require, save, verdict
 from .environment import EnvAgent
 from .evaluation_refinement import compare, summarize
 from .solutions import execute_script, generate_cases, label
 
 
-def promote_to_regression(ctx):
-    for case in ctx.holdout:
+def promote_to_regression(ctx, failed):
+    promoted = [c for c in ctx.holdout if c.name in failed]
+    for case in promoted:
         case.split = "regression"
-    ctx.event("regression", cases=[c.name for c in ctx.holdout])
-    ctx.regressions.extend(ctx.holdout)
+    ctx.event("regression", cases=[c.name for c in promoted])
+    ctx.regressions.extend(promoted)
     ctx.holdout = []
 
 
@@ -46,9 +47,13 @@ class Validation:
                 ctx.candidates.remove(c)
                 raise Problem("solutions", f"{c.name} did not reproduce on rebuild")
             replay.append(rerun)
+        result, folder = execute_script(ctx, "nop-replay", ":", image)
+        nop = label(ctx, "nop-replay", ":", result, folder, "replay", split="replay", parent="nop")
+        require(result.code == 0, "environment", "Cannot replay the no-op")
+        require(verdict(nop.expected) == FAIL, "planning", "Clean no-op already meets the task")
         if not ctx.holdout:
             holdout = generate_cases(ctx, "held", image)
-            prior = ctx.candidates + ctx.regressions
+            prior = ctx.candidates + ctx.seen_holdouts
             known = {c.script.strip() for c in prior}
             require(
                 not any(c.script.strip() in known for c in holdout),
@@ -62,15 +67,21 @@ class Validation:
                 "Generate new targeted errors for the held-out cases",
             )
             ctx.holdout = holdout
+            ctx.seen_holdouts.extend(holdout)
         save(ctx.folder / "held-out.json", [c.evidence() for c in ctx.holdout])
-        cases = ctx.candidates + ctx.regressions + replay + ctx.holdout
+        cases = ctx.candidates + ctx.regressions + replay + [nop] + ctx.holdout
         try:
             rows = compare(ctx, verifier, cases, target)
             repeat = compare(ctx, verifier, cases, target)
         except Problem:
-            promote_to_regression(ctx)
+            if ctx.history[-1]["action"] == "checker_error":
+                promote_to_regression(ctx, [ctx.history[-1]["name"]])
             raise
-        require(rows == repeat, "validation", "Unstable grades. Replay the same frozen task and submissions.")
+        if rows != repeat:
+            changed = [r["name"] for r, s in zip(rows, repeat) if r != s]
+            save(ctx.folder / "validation.json", {"unstable": changed, "cases": rows, "repeat": repeat})
+            ctx.event("unstable", cases=changed)
+            raise Problem("validation", "Unstable grades. Replay the same frozen task and submissions.")
         report = {
             **summarize(rows),
             "clean_build": True,
@@ -84,5 +95,5 @@ class Validation:
         save(ctx.folder / "validation.json", report)
         ctx.event("validation", **{k: v for k, v in report.items() if k != "cases"})
         if report["discrepancies"]:
-            promote_to_regression(ctx)
+            promote_to_regression(ctx, report["held_out"]["discrepancies"])
         return report

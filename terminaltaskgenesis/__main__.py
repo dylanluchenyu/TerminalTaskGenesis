@@ -25,6 +25,12 @@ def main():
     )
     parser.add_argument("--model", default=os.getenv("MODEL"))
     parser.add_argument("--auditor-model", help="Separate model for independent evidence")
+    parser.add_argument(
+        "--judge-models",
+        nargs=3,
+        metavar=("J1", "J2", "J3"),
+        help="Three independent solution judges, defaulting to the auditor model",
+    )
     parser.add_argument("--base-url", help="Chat Completions endpoint base, including /v1")
     parser.add_argument("--solutions", type=int, default=4, help="Blind attempts per round")
     parser.add_argument("--steps", type=int, default=3, help="Terminal turns per attempt")
@@ -46,7 +52,7 @@ def main():
             return 0 if report["sources"] else 1
         if not args.model:
             parser.error("Set MODEL or --model. For search alone use --research-only")
-        model = Model(args.model, args.auditor_model, args.base_url)
+        model = Model(args.model, args.auditor_model, args.base_url, judge_models=args.judge_models)
         if args.until not in {"research", "planning"} and not shutil.which("docker"):
             parser.error("Docker is required from environment onward. Use --until planning for a draft")
         pipeline = Pipeline(

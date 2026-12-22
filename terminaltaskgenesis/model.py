@@ -7,9 +7,14 @@ from urllib.parse import urlsplit
 
 
 class Model:
-    def __init__(self, name, auditor=None, base_url=None):
+    def __init__(self, name, auditor=None, base_url=None, *, judge_models=None):
         self.name = name
         self.auditor = auditor or name
+        self.judge_models = tuple(judge_models) if judge_models is not None else (self.auditor,) * 3
+        if len(self.judge_models) != 3 or not all(
+            isinstance(m, str) and m.strip() for m in self.judge_models
+        ):
+            raise ValueError("Specify exactly three solution judge models")
         self.base = (base_url or "https://api.openai.com/v1").rstrip("/")
         url = urlsplit(self.base)
         if url.scheme != "https" and not (
@@ -27,8 +32,11 @@ class Model:
             "Create original tasks and examples. Do not reproduce existing benchmark tasks, "
             "public solutions or patches. Use only the supplied evidence.\n" + prompt
         )
+        model = self.auditor if role in {"audit", "cases"} else self.name
+        if role == "solution_judge":
+            model = self.judge_models[inputs["judge_id"] - 1]
         body = {
-            "model": self.auditor if role in {"audit", "cases"} else self.name,
+            "model": model,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},

@@ -5,8 +5,24 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path, PurePosixPath
+from threading import Lock
 
 STAGES = ("research", "planning", "environment", "verifier", "solutions", "refinement", "validation", "judge")
+
+
+PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
+
+
+def verdict(labels):
+    if FAIL in labels.values():
+        return FAIL
+    if labels and all(value == PASS for value in labels.values()):
+        return PASS
+    return UNKNOWN
+
+
+def nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
 
 
 class Problem(Exception):
@@ -67,10 +83,14 @@ class Submission:
     rule: str = ""
     description: str = ""
     edit: str = ""
+    observations: dict = field(default_factory=dict)
+    vote: dict = field(default_factory=dict)
 
     @property
     def valid(self):
-        return all(self.expected.values())
+        return verdict(self.expected) == PASS and (
+            self.role in ("nop", "replay") or self.vote.get("status") == PASS
+        )
 
     def evidence(self):
         return dict(
@@ -83,6 +103,9 @@ class Submission:
             edit=self.edit,
             script=self.script,
             expected=self.expected,
+            status=self.vote.get("status", verdict(self.expected)),
+            observations=self.observations,
+            vote=self.vote,
             outputs=self.outputs,
             exit_code=self.exit_code,
         )
@@ -93,6 +116,7 @@ class Suite:
     files: dict
     image: str
     folder: Path
+    references: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -107,6 +131,7 @@ class Run:
     attempt: int = 0
     stage: str = "research"
     history: list = field(default_factory=list)
+    _event_lock: Lock = field(default_factory=Lock, init=False, repr=False)
     feedback: dict = field(default_factory=dict)
     archived: list = field(default_factory=list)
 
@@ -123,6 +148,7 @@ class Run:
     candidates: list = field(default_factory=list)
     regressions: list = field(default_factory=list)
     holdout: list = field(default_factory=list)
+    seen_holdouts: list = field(default_factory=list)
     frozen: Path = None
     fingerprint: dict = field(default_factory=dict)
 
@@ -155,17 +181,18 @@ class Run:
         return self.feedback.get("reason") if self.feedback.get("target") == self.stage else None
 
     def event(self, action, **data):
-        item = dict(
-            seq=len(self.history) + 1,
-            at=datetime.now(timezone.utc).isoformat(),
-            attempt=self.attempt,
-            stage=self.stage,
-            action=action,
-            **data,
-        )
-        self.history.append(item)
-        with (self.root / "trajectory.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+        with self._event_lock:
+            item = dict(
+                seq=len(self.history) + 1,
+                at=datetime.now(timezone.utc).isoformat(),
+                attempt=self.attempt,
+                stage=self.stage,
+                action=action,
+                **data,
+            )
+            self.history.append(item)
+            with (self.root / "trajectory.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(item, ensure_ascii=False) + "\n")
 
     def ask(self, role, prompt, **inputs):
         self.event("request", role=role, inputs=sorted(inputs))
@@ -173,4 +200,14 @@ class Run:
         if not isinstance(result, dict):
             raise ValueError(f"{role} must return a JSON object")
         self.event("response", role=role, fields=sorted(result))
+        if "missing" in result:
+            reason = result["missing"]
+            if not nonempty(reason):
+                raise ValueError(f"{role} must explain missing information")
+            target = {"cases": "solutions", "audit": "verifier", "refinement": "planning"}.get(
+                role, self.stage
+            )
+            if role in {"solution", "solution_judge", "judge"}:
+                raise ValueError(reason)
+            raise Problem(target, reason)
         return result

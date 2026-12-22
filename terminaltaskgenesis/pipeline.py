@@ -43,6 +43,7 @@ class Pipeline:
             topic=ctx.topic,
             model=getattr(ctx.model, "name", None),
             auditor=getattr(ctx.model, "auditor", None),
+            solution_judges=getattr(ctx.model, "judge_models", None),
             trials=ctx.solutions,
             steps=ctx.steps,
             runtime=type(ctx.runtime).__name__,

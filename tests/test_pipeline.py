@@ -2,13 +2,13 @@
 
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
-from tempfile import TemporaryDirectory
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from terminaltaskgenesis.core import STAGES, digest
+from terminaltaskgenesis.core import FAIL, PASS, STAGES, digest
 from terminaltaskgenesis.pipeline import Pipeline
 from terminaltaskgenesis.runtime import Result
 
@@ -31,13 +31,16 @@ class FixtureRuntime:
                 assert not (app / "solution").exists()
             else:
                 shutil.copytree(submission, app)
-                assert script == "sh /tests/test.sh"
-                script = 'sh "$TEST_RUNNER"'
+                if script == "sh /tests/test.sh":
+                    script = 'sh "$TEST_RUNNER"'
+                else:
+                    assert script.startswith("export TESTS_DIR=") and image.name == "audit"
             env = {
                 "APP_DIR": str(app),
                 "VERIFIER_LOG_DIR": str(logs),
                 "PATH": os.defpath,
                 "TEST_RUNNER": str(image / "test.sh"),
+                "TESTS_DIR": str(image),
             }
             proc = subprocess.run(
                 ["/bin/sh", "-ec", script], cwd=app, env=env, timeout=3, text=True, capture_output=True
@@ -52,7 +55,7 @@ class FixtureRuntime:
                         shutil.copytree(source, dest)
                     elif source.exists():
                         shutil.copyfile(source, dest)
-            if submission is not None and proc.returncode == 0:
+            if submission is not None and image.name != "audit" and proc.returncode == 0:
                 assert (logs / "reward.txt").read_text().strip() in ("0", "1")
             return Result(proc.returncode, proc.stdout + proc.stderr)
 
@@ -60,6 +63,7 @@ class FixtureRuntime:
 class Author:
     def __init__(self):
         self.calls = []
+        self.prompts = []
         self.instruction = "Read in/queue and write a daily queue report. Each input line is a record."
         self.files = {"in/queue": "red\nblue\nred\n"}
         self.artifacts = {"out/colors": "Sorted unique colors", "out/count": "Total records"}
@@ -80,9 +84,12 @@ class Author:
             "count": """test -f out/count && awk 'NF != 1 || $1 !~ /^0*3$/ {bad=1} END {exit (bad || NR != 1)}' out/count""",
         }
         self.audit = {
-            "colors": """test -f out/colors && test "$(sed '/^$/d' out/colors)" = "$(sort -u "$TESTS_DIR/inputs/in/queue")" """,
-            "count": """test -f out/count && awk -v n="$(awk 'END{print NR}' "$TESTS_DIR/inputs/in/queue")" \
-                'NR==1 && NF==1 && $1 ~ /^[0-9]+$/ && $1+0==n {ok=1} END {exit !(ok && NR==1)}' out/count""",
+            "colors": """sed '/^$/d' "$1" """,
+            "count": """awk 'NF==1 && NR==1 && $1 ~ /^[0-9]+$/ {value=$1+0} END{print value}' "$1" """,
+        }
+        self.references = {
+            "colors": 'sort -u "$TESTS_DIR/inputs/in/queue"',
+            "count": """awk 'END{print NR}' "$TESTS_DIR/inputs/in/queue" """,
         }
         self.fixture = {"colors": "blue\nred\n"}
         self.initial = self.checks
@@ -91,6 +98,7 @@ class Author:
 
     def __call__(self, role, prompt, inputs):
         self.calls.append((role, inputs))
+        self.prompts.append((role, prompt))
         if self.failures.get(role):
             self.failures[role] -= 1
             raise ValueError("injected failure")
@@ -114,6 +122,10 @@ class Author:
                 refined_rubric={
                     k: {
                         "from": ["R1"],
+                        "artifact": list(self.artifacts)[list(self.rules).index(k)],
+                        "observable": text,
+                        "operator": "eq",
+                        "violation": self.edges[k],
                         "criterion": text,
                         "check": f"Private method for {k}",
                         "boundary": self.edges[k],
@@ -123,16 +135,34 @@ class Author:
             )
         if role == "environment":
             return dict(base_image="debian:bookworm-slim", install="", files=self.files, smoke=self.smoke)
-        if role in ("audit", "verifier", "refinement"):
-            if role == "refinement":
-                self.revisions += 1
-            checks = {"audit": self.audit, "verifier": self.initial, "refinement": self.checks}[role]
-            return dict(checks=checks, fixtures=self.fixture)
+        if role == "audit":
+            return dict(checks=self.audit, references=self.references, fixtures={})
+        if role == "refinement":
+            self.revisions += 1
+            return dict(
+                checks=self.checks,
+                fixtures=self.fixture,
+                reasons={k: f"Measure {v}" for k, v in self.rules.items()},
+            )
+        if role == "verifier":
+            return dict(checks=self.initial, fixtures=self.fixture)
         if role == "solution":
             if inputs["trial"] == 1 and not inputs["observations"]:
                 return {"script": "ls -R", "done": False}
             script = [self.solve, self.other, self.wrong, "exit 1"][(inputs["trial"] - 1) % 4]
             return {"script": script, "done": True}
+        if role == "solution_judge":
+            votes = {}
+            for key, reading in inputs["observations"].items():
+                value = reading["observed"]
+                if not reading["present"]:
+                    ok = False
+                elif reading["operator"] == "le":
+                    ok = float(value) <= reading["reference"] + reading["tolerance"]
+                else:
+                    ok = value == reading["reference"]
+                votes[key] = dict(status=PASS if ok else FAIL, reason=f"Observed {value!r} for {key}")
+            return {"rules": votes}
         if role == "cases":
             return {"cases": self.cases(inputs["split"], inputs["round"])}
         if role == "judge":
@@ -179,9 +209,8 @@ SH"""
         self.initial = self.checks = {
             "upper": 'test "$(sh scripts/title.sh Zebra)" = ZEBRA && test "$(sh scripts/title.sh a)" = A'
         }
-        self.audit = {
-            "upper": 'test "$(sh scripts/title.sh purple)" = PURPLE && test "$(sh scripts/title.sh b)" = B'
-        }
+        self.audit = {"upper": 'sh "$1" purple && sh "$1" b'}
+        self.references = {"upper": "printf 'purple\\nb\\n' | tr a-z A-Z"}
         self.fixture = {}
 
     def cases(self, split, index):
@@ -239,7 +268,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(len(ctx.valid_solutions), 2)
         self.assertEqual(len([c for c in ctx.candidates if c.role == "solution"]), 4)
         trials = [x for k, x in self.author.calls if k == "solution"]
-        self.assertIn("queue", trials[1]["observations"][0]["output"])
+        retry = next(t for t in trials if t["trial"] == 1 and t["observations"])
+        self.assertIn("queue", retry["observations"][0]["output"])
         for t in trials:
             self.assertEqual(
                 set(t),
@@ -314,7 +344,7 @@ class PipelineTests(unittest.TestCase):
                     self.assertEqual((case.parent, case.split), (parent.name, split))
                     self.assertIn(parent.script, case.script)
                     self.assertTrue(case.script.endswith(case.edit + "\n"))
-                    self.assertEqual(case.expected[key], role == "boundary_pass")
+                    self.assertEqual(case.expected[key], PASS if role == "boundary_pass" else FAIL)
                     self.assertEqual(case.exit_code, 0)
         dev, held = [i for k, i in self.author.calls if k == "cases"]
         self.assertEqual(dev["boundaries"], self.author.edges)
@@ -425,9 +455,28 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["history"][0]["target"], "refinement")
         self.assertTrue(any(e["action"] == "rollback" for e in self.events))
         ctx = self.pipeline.ctx
-        self.assertTrue(ctx.regressions)
+        self.assertEqual([c.name for c in ctx.regressions], ["held-0-mutation-count"])
+        followup = [i for k, i in base.calls if k == "refinement"][-1]
+        self.assertEqual(
+            [c["name"] for c in followup["submissions"] if c["split"] == "regression"],
+            ["held-0-mutation-count"],
+        )
+        self.assertNotIn("held-0-boundary_pass-colors", json.dumps(followup))
+        self.assertTrue(any(e["action"] == "revision" for e in followup["previous_refinements"]))
         self.assertEqual({c.split for c in ctx.regressions}, {"regression"})
         self.assertTrue({c.name for c in ctx.holdout}.isdisjoint(c.name for c in ctx.regressions))
+
+    def test_held_out_v0_disagreement_is_repaired_without_replacing_v0(self):
+        self.author.initial = {
+            **self.author.checks,
+            "count": 'if grep -q "^7" out/count; then exit 0; fi\n' + self.author.checks["count"],
+        }
+        result = self.generate(1)
+        self.assertEqual(result["result"], "accepted", result)
+        self.assertEqual(result["history"][0]["target"], "refinement")
+        self.assertEqual(result["history"][0]["rules"], ["count"])
+        self.assertEqual(sum(k == "verifier" for k, _ in self.author.calls), 1)
+        self.assertEqual([c.name for c in self.pipeline.ctx.regressions], ["held-0-mutation-count"])
 
     def test_stage_retries_and_archive(self):
         self.author.failures = {"research": 1, "planning": 1, "environment": 1, "solution": 4}
@@ -447,6 +496,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_frozen_replay_on_inconsistent_grades(self):
         from unittest.mock import patch
+
         from terminaltaskgenesis.agents import validation
 
         compare = validation.compare
@@ -494,8 +544,24 @@ class PipelineTests(unittest.TestCase):
             if role == "judge":
                 return {
                     "issues": [
-                        {"target": "solutions", "reason": "same approach"},
-                        {"target": "planning", "reason": "ambiguous ordering"},
+                        dict(
+                            target="solutions",
+                            reason="same approach",
+                            rules=[],
+                            events=[1],
+                            counterevidence="different commands",
+                            next_experiment="try a third approach",
+                        ),
+                        dict(
+                            target="planning",
+                            reason="ambiguous ordering",
+                            rules=["colors"],
+                            events=[
+                                next(e["seq"] for e in inputs["trajectory"] if e["action"] == "contract")
+                            ],
+                            counterevidence="both use sort",
+                            next_experiment="specify ordering",
+                        ),
                     ]
                 }
             return base(role, prompt, inputs)
@@ -503,13 +569,19 @@ class PipelineTests(unittest.TestCase):
         self.author = answer
         result = self.generate()
         self.assertEqual(result["history"][0]["target"], "planning")
+        self.assertEqual(result["history"][0]["rules"], ["colors"])
+        self.assertIn(
+            next(e["seq"] for e in self.events if e["action"] == "contract"),
+            result["history"][0]["evidence_seq"],
+        )
         self.assertFalse((self.out / "accepted").exists())
 
     def test_web_to_plan_uses_real_model_envelope(self):
         import io
         from unittest.mock import patch
-        from terminaltaskgenesis.model import Model
+
         from terminaltaskgenesis import web
+        from terminaltaskgenesis.model import Model
 
         def fetch(url):
             if "api.stackexchange.com" in url:
@@ -548,6 +620,9 @@ class PipelineTests(unittest.TestCase):
             body = json.loads(req.data)
             self.assertEqual(body["model"], "writer")
             self.assertEqual(len(body["messages"]), 2)
+            self.assertIn("# Role", body["messages"][0]["content"])
+            self.assertNotIn("missing queue counts", body["messages"][0]["content"])
+            self.assertIsInstance(json.loads(body["messages"][1]["content"]), dict)
             msg = {"content": json.dumps(replies.pop(0))}
             return io.BytesIO(json.dumps({"choices": [{"message": msg}]}).encode())
 

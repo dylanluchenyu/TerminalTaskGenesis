@@ -1,20 +1,8 @@
 """Select a real workflow using search observations, never a benchmark task bank."""
 
 from .. import web
-from ..core import require, save
-
-SEARCH = """Propose a search for a real workflow or documented failure matching the topic.
-Return {"query":"2-5 concrete English keywords","documentation":"optional relevant HTTPS manual URL"}.
-Choose a supported documentation host or omit the URL. Change focus after a failed search."""
-
-SELECT = """Derive a challenging, reproducible original terminal task from the evidence.
-Use the behavior, invent fresh data and a new scenario. Do not copy a task or its solution.
-Return {"task_idea":"original scenario and objective",
-"materials":[{"id":"S1","quote":"short exact phrase","fact":"what this supports"}],
-"initial_rubric":{"R1":{"criterion":"proposed observable outcome","sources":["S1"]}},
-"questions":["open question"]}. Ground each provisional criterion in selected materials.
-Identify useful behavior, not a required implementation. Use two sites for web research. Avoid retired ideas.
-For an infeasible direction return {"infeasible":"specific missing information"}."""
+from ..core import nonempty, require, save
+from .prompts import SEARCH, SELECT
 
 
 class ResearchAgent:
@@ -40,6 +28,11 @@ class ResearchAgent:
                 sites=sorted(web.DOC_HOSTS),
                 feedback=ctx.repair_reason,
             )
+            require(
+                nonempty(params["query"]) and isinstance(params.get("documentation", ""), str),
+                "research",
+                "Invalid search query or manual URL",
+            )
             report = web.search(params["query"], params.get("documentation"))
         save(ctx.folder / "research.json", report)
         items = report["sources"]
@@ -61,10 +54,17 @@ class ResearchAgent:
         require("infeasible" not in idea, "research", idea.get("infeasible"))
         available = {s["id"]: s for s in items}
         selected = {}
+        require(
+            isinstance(idea["materials"], list)
+            and isinstance(idea.get("questions", []), list)
+            and all(nonempty(q) for q in idea.get("questions", [])),
+            "research",
+            "Invalid materials or questions",
+        )
         for item in idea["materials"]:
             key = item["id"]
             require(
-                key in available and item["fact"].strip(),
+                key in available and nonempty(item["fact"]) and nonempty(item["quote"]),
                 "research",
                 f"Unknown source or missing fact for {key}",
             )
@@ -83,14 +83,18 @@ class ResearchAgent:
         )
         rubric = idea["initial_rubric"]
         require(
-            idea["task_idea"].strip() and isinstance(rubric, dict) and rubric,
+            nonempty(idea["task_idea"]) and isinstance(rubric, dict) and rubric,
             "research",
             "Missing idea or initial rubric",
         )
         for key, entry in rubric.items():
             ids = entry["sources"]
             require(
-                entry["criterion"].strip() and isinstance(ids, list) and ids and set(ids) <= selected.keys(),
+                nonempty(key)
+                and nonempty(entry["criterion"])
+                and isinstance(ids, list)
+                and ids
+                and set(ids) <= selected.keys(),
                 "research",
                 f"Initial criterion {key} needs a description and selected source IDs",
             )

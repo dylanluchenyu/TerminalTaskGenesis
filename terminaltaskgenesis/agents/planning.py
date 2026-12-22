@@ -1,28 +1,37 @@
 """Define the public contract before creating any workspace files."""
 
+import math
 import re
-from ..core import relative, require, save
 
-PLAN = """Design one self-contained offline task performed in a Linux terminal working in /app.
-Choose the workflow, languages, tools, filenames and deliverables from the evidence. Write a precise
-public specification, with constraints, schemas or tolerances and a reproducible starting symptom
-where relevant. Provide every input, code file, fixture and document the solver needs. Do not
-require an unavailable service. Artifacts may be edited inputs, new files or directories.
-All paths in the maps are relative to /app. The verifier sees only artifacts and pristine inputs,
-so make every required outcome independently observable. Include real alternatives and plausible
-single-rule failures. Resolve the research questions. Split or merge initial criteria as needed,
-tracing each refined criterion to the initial rubric. Map each unused initial criterion ID to
-a reason in "dropped". Leave this map empty if all initial criteria are covered.
-Specify one meaningful edge per rule, including a passing and a failing example.
-Keep every condition needed to solve the task public. Return
-{"task_specification":{"instruction":"public Markdown task","artifacts":{"path":"what to submit"}},
-"environment_plan":{"files":{"path":"public starting contents and purpose"},
-"dependencies":["tool and version"],"smoke":"what the initial-state check must establish"},
-"refined_rubric":{"rule_id":{"from":["R1"],"criterion":"precise public acceptance condition",
-"check":"private method to check it","boundary":"private examples around a public condition"}},
-"dropped":{}}.
-Use simple ASCII criterion IDs. Explain necessary facts in the public files, keep answers and
-grading methods private. Design a fresh task when prior feedback indicates a contradiction."""
+from ..core import nonempty, relative, require, save
+from .prompts import PLAN
+
+
+def number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def validate_measurement(key, entry, outputs):
+    op = entry["operator"]
+    ref = entry.get("reference")
+    tol = entry.get("tolerance", 0)
+    require(
+        entry["artifact"] in outputs and nonempty(entry["observable"]) and nonempty(entry["violation"]),
+        "planning",
+        f"{key} needs a declared artifact, observable and violation",
+    )
+    require(
+        op in ("eq", "le", "ge")
+        and (number(ref) or (op == "eq" and ("reference" not in entry or nonempty(ref)))),
+        "planning",
+        f"Missing or invalid reference for {key}",
+    )
+    require(
+        "tolerance" not in entry
+        or (number(ref) and number(tol) and tol >= 0 and nonempty(entry.get("justification"))),
+        "planning",
+        f"Unjustified tolerance for {key}",
+    )
 
 
 class PlanningAgent:
@@ -47,27 +56,30 @@ class PlanningAgent:
                 and isinstance(parents, list)
                 and parents
                 and set(parents) <= initial.keys()
-                and all(entry[field].strip() for field in ("criterion", "check", "boundary")),
+                and all(nonempty(entry[field]) for field in ("criterion", "check", "boundary")),
                 "planning",
                 f"Rule {key} needs initial rubric IDs, a public condition, a check and a boundary",
             )
+            validate_measurement(key, entry, spec["artifacts"])
             used.update(parents)
         dropped = plan.get("dropped", {})
         require(
             isinstance(dropped, dict)
             and initial.keys() - used == dropped.keys()
-            and all(reason.strip() for reason in dropped.values()),
+            and all(nonempty(reason) for reason in dropped.values()),
             "planning",
             "Account for every unused initial criterion with a reason",
         )
         inputs, outputs = env["files"], spec["artifacts"]
         require(
-            spec["instruction"].strip()
+            nonempty(spec["instruction"])
             and isinstance(inputs, dict)
             and isinstance(outputs, dict)
             and outputs
-            and env["smoke"]
-            and isinstance(env["dependencies"], list),
+            and all(nonempty(text) for text in (*inputs.values(), *outputs.values()))
+            and nonempty(env["smoke"])
+            and isinstance(env["dependencies"], list)
+            and all(nonempty(dep) for dep in env["dependencies"]),
             "planning",
             "Incomplete workspace contract",
         )
