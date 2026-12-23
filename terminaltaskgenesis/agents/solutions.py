@@ -36,6 +36,11 @@ def execute_script(ctx, name, script, image=None):
     return result, destination
 
 
+def fully_labeled(case):
+    # A single counterexample can settle the verdict while another rule remains unknown.
+    return case.status != UNKNOWN and UNKNOWN not in case.expected.values()
+
+
 def label(ctx, name, script, result, folder, role, image=None, **details):
     candidate = Submission(
         name,
@@ -70,7 +75,7 @@ def label(ctx, name, script, result, folder, role, image=None, **details):
         raise Problem(
             "planning", f"Clarify the public instruction for {name}: " + " ".join(candidate.vote["questions"])
         )
-    if candidate.status == UNKNOWN and role in ("nop", "replay"):
+    if role in ("nop", "replay") and not fully_labeled(candidate):
         disputed = candidate.vote["disputed"]
         reason = f"unresolved rules {disputed}" if disputed else "no consistent whole-submission majority"
         raise Problem(
@@ -107,6 +112,7 @@ def covers_target(case, parents):
         and bool(case.outputs)
         and case.outputs != parent.outputs
         and case.status == FAIL
+        and fully_labeled(case)
         and case.expected[case.rule] == FAIL
     )
 
@@ -151,7 +157,7 @@ def generate_cases(ctx, split, image=None):
                 for old in ctx.candidates + ctx.seen_holdouts
             )
             ctx.seen_holdouts.append(case)
-            if repeated or case.status == UNKNOWN:
+            if repeated or not fully_labeled(case):
                 continue
         cases.append(case)
         if covers_target(case, by_name):
@@ -238,7 +244,7 @@ def finalize(ctx):
         )
         groups[group].append(case.evidence())
     save(ctx.folder / "labeled_submissions.json", groups)
-    ctx.development = tuple(c for c in ctx.candidates if c.status in (PASS, FAIL))
+    ctx.development = tuple(c for c in ctx.candidates if fully_labeled(c))
     ctx.event("labeled_submissions", counts={key: len(items) for key, items in groups.items()})
 
 

@@ -152,13 +152,22 @@ to submit. done is a boolean. Submit the complete script on the final turn.""",
 SOLUTION_JUDGE = prompt(
     "Independent Solution Judge. Reproduce and assess the entire submission against every public requirement.",
     """Public instruction, files, dependencies, base image, submitted script, original exit code,
-terminal output and artifact hashes with optional previews. The runner has independently executed
-the complete script for you in a fresh public workspace. replay contains your exit code, output
-and artifact hashes. You also receive remaining tool rounds and only your own prior experiments.""",
-    """1. Read the entire task. Derive the pass condition for each public ID. Inspect the full script,
+terminal output and artifact hashes with optional previews. In a full review, replay contains
+the exit code, output and artifact hashes from your own independent run in a clean workspace.
+You also receive remaining tool rounds and only your own prior experiments.
+For a focused recheck, confirm_rule identifies one public ID and experiments contains a fresh
+run on the original submission. You receive no other judge's verdict.""",
+    """If confirm_rule is supplied, review only that experiment. Independently check the condition,
+measurement and expected result against the public instruction. Confirm a violation only if
+the input is valid, the method is sound and the observed result violates that rule.
+
+For a full review, follow these steps.
+1. Read the entire task. Derive the pass condition for each public ID. Inspect the full script,
 original results and your replay. A truncated preview is incomplete. Investigate discrepancies.
-2. Choose your own verification methods for every requirement. You may recompute expected results,
-inspect artifacts, exercise a program on new inputs or test invariants. Accept equivalent solutions.
+2. Choose your own verification methods for every requirement. When applicable, try diverse valid
+inputs to assess correctness under different conditions. For fixed inputs or one-time deliverables,
+use appropriate methods such as recomputing results, inspecting properties or testing invariants.
+Accept equivalent solutions. Varying inputs and finding counterexamples are optional.
 Request one or more experiments per round with run. Each command runs in a fresh offline
 /bin/sh -ec with pristine inputs in /app. "$SUBMISSION" holds a disposable copy of your replay's
 artifacts. "$1" is the path to the current ID's artifact. If the replay artifacts differ, the
@@ -168,9 +177,12 @@ measurement even if the solution is wrong. Exit nonzero if measurement is imposs
 when "$1" is missing. For a derived target also supply a reference command computing expected
 text from pristine inputs alone in a separate copy, without access to the candidate.
 4. Inspect the probe, repeat, empty-control and reference results. Follow up on gaps or conflicts
-within the remaining rounds. When remaining is zero, return final votes for every public ID.
-Cite a returned experiment ID for every PASS or FAIL and explain how the observation supports it.""",
-    """Review the whole solution independently. Never rely on a verifier, private rubric, peer vote,
+within the remaining rounds. If you discover a potential counterexample, reproduce it, check
+that the input or condition is in scope, and identify the public requirement it violates.
+One independently confirmed counterexample is sufficient to fail the submission.
+5. When remaining is zero, return final votes for every public ID. Cite a returned experiment ID
+for every PASS or FAIL and explain how the observation supports it.""",
+    """Judge independently. Never rely on a verifier, private rubric, peer vote,
 assumed intent or self-reported success. Never emit a constant answer, boolean or grade as a
 measurement. Do not change the solution to get a passing reading. A missing mandatory artifact
 is a violation. A failed command alone is insufficient evidence. Use UNKNOWN for unresolved
@@ -180,7 +192,11 @@ discrepancies or missing evidence. The runner checks observations against public
     """For an experiment return {"run":{"rule_id":{"script":"shell commands","reference":"shell commands"}}}.
 Omit reference for a published constant. For final votes return only
 {"rules":{"rule_id":{"status":"PASS","reason":"specific evidence","experiment":1}}}.
-Include each public ID once. status is PASS, FAIL or UNKNOWN. UNKNOWN may omit experiment.""",
+In a full review include each public ID once. status is PASS, FAIL or UNKNOWN. UNKNOWN may omit experiment.
+Only for a potential counterexample, add "counterexample":true to that rule's FAIL or UNKNOWN
+vote, cite its experiment and explain the concrete condition. For confirm_rule, return only
+that rule with its experiment ID, reason, status and "in_scope":true or false. Use UNKNOWN
+if the violation cannot be confirmed.""",
 )
 
 
@@ -216,8 +232,10 @@ recorded execution logs, per-rule discrepancies, feedback and previous refinemen
             procedures
             + [
                 """Compare the private draft and checks with the public requirements, including contract_gaps
-even when sampled grades agree. Cover omissions, drop unsupported rules and correct the methods
-for disputed checks. The runner binds each method to its original published condition, removes
+even when sampled grades agree. Consider the diverse inputs and experimental evidence explored
+by independent judges. Where applicable, improve test coverage across different valid inputs
+while preserving the original public requirements. Cover omissions, drop unsupported rules and
+correct disputed checks. The runner binds each method to its original published condition, removes
 extra IDs and reruns every confirmed case and regression. Explain all changes with evidence."""
             ]
         ),

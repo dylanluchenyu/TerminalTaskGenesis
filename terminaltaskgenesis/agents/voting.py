@@ -9,6 +9,7 @@ from .evidence import experiment, supported_status
 from .prompts import SOLUTION_JUDGE
 
 MAX_ROUNDS = 3
+REVIEW_ERRORS = (LookupError, ValueError, TypeError, RuntimeError, OSError, subprocess.TimeoutExpired)
 
 
 def ballot(ctx, judge_id, candidate, image, inputs):
@@ -75,7 +76,9 @@ def ballot(ctx, judge_id, candidate, image, inputs):
                 raise ValueError(f"Invalid vote for {key}")
             claims[key], reasons[key] = claim, reason
             labels[key] = UNKNOWN
-            if claim == UNKNOWN:
+            if vote.get("counterexample") is True and claim != PASS:
+                account.setdefault("counterexamples", []).append(key)
+            elif claim == UNKNOWN:
                 continue
             index = vote.get("experiment")
             if type(index) is not int or not 1 <= index <= len(experiments):
@@ -94,8 +97,57 @@ def ballot(ctx, judge_id, candidate, image, inputs):
             evidence=evidence,
             status=verdict(labels),
         )
-    except (LookupError, ValueError, TypeError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+    except REVIEW_ERRORS as exc:
         return dict(**account, labels=unknown, status=UNKNOWN, error=str(exc))
+
+
+def confirm_counterexample(ctx, candidate, image, inputs, source, key):
+    """Rerun the cited experiment on the submission and ask another judge to check its scope."""
+    judge = source["judge_id"] % 3 + 1
+    index = source.get("evidence", {}).get(key)
+    check = dict(rule=key, reported_by=source["judge_id"], experiment=index, judge_id=judge, status=UNKNOWN)
+    if index is None:
+        return dict(check, error="Missing supporting experiment")
+    record = source["experiments"][index - 1]
+    rule = ctx.requirements[key]
+    if supported_status(rule, record) != FAIL:
+        return dict(check, error="The cited observation does not establish a violation")
+
+    request = dict(script=record["script"], reference=record.get("reference_script"))
+    label = f"judge/{candidate.name}/{judge}/confirm"
+    rerun = experiment(ctx, image, candidate.artifacts, label, 1, key, request)
+    check["rerun"] = rerun
+    original = record.get("original", record)
+    if supported_status(rule, rerun) != FAIL or any(
+        rerun.get(field) != original.get(field) for field in ("probe", "reference")
+    ):
+        return dict(check, error="The violation did not reproduce on the submitted artifacts")
+
+    try:
+        answer = ctx.ask(
+            "solution_judge",
+            SOLUTION_JUDGE,
+            judge_id=judge,
+            confirm_rule=key,
+            remaining=0,
+            experiments=[rerun],
+            **inputs,
+        )
+        if nonempty(answer.get("needs_planning")):
+            return dict(check, needs_planning=answer["needs_planning"])
+        finding = answer["rules"][key]
+        check["finding"] = finding
+        if (
+            finding["status"] == FAIL
+            and finding.get("in_scope") is True
+            and type(finding.get("experiment")) is int
+            and finding["experiment"] == rerun["id"]
+            and nonempty(finding["reason"])
+        ):
+            check["status"] = FAIL
+    except REVIEW_ERRORS as exc:
+        check["error"] = str(exc)
+    return check
 
 
 def majority(votes):
@@ -105,17 +157,29 @@ def majority(votes):
     return UNKNOWN
 
 
-def tally(ballots, rules):
-    """Require both a per-rule majority and a majority for the same overall verdict."""
+def tally(ballots, rules, counterexamples=()):
+    """Keep the ordinary majority for audit and resolve reported counterexamples separately."""
     winners = {k: majority([b["labels"][k] for b in ballots]) for k in rules}
     overall = majority([b["status"] for b in ballots])
+    confirmed = {c["rule"] for c in counterexamples if c["status"] == FAIL}
+    for check in counterexamples:
+        key = check["rule"]
+        winners[key] = FAIL if key in confirmed else UNKNOWN
     disputed = [k for k in rules if winners[k] == UNKNOWN]
     status = overall if not disputed and overall == verdict(winners) else UNKNOWN
-    questions = [b["needs_planning"] for b in ballots if "needs_planning" in b]
+    if confirmed:
+        status = FAIL
+    questions = [b["needs_planning"] for b in (*ballots, *counterexamples) if "needs_planning" in b]
     if questions:
         status = UNKNOWN
     return dict(
-        ballots=ballots, rules=winners, overall=overall, disputed=disputed, status=status, questions=questions
+        ballots=ballots,
+        rules=winners,
+        overall=overall,
+        disputed=disputed,
+        status=status,
+        questions=questions,
+        counterexamples=list(counterexamples),
     )
 
 
@@ -148,6 +212,11 @@ def review(ctx, candidate, result, public, image):
     with ThreadPoolExecutor(max_workers=3) as pool:
         futures = [pool.submit(ballot, ctx, i, candidate, image, inputs) for i in (1, 2, 3)]
         ballots = [future.result() for future in futures]
-    vote = tally(ballots, ctx.rules)
+    checks = []
+    if not any("needs_planning" in b for b in ballots):
+        for source in ballots:
+            for key in source.get("counterexamples", []):
+                checks.append(confirm_counterexample(ctx, candidate, image, inputs, source, key))
+    vote = tally(ballots, ctx.rules, checks)
     ctx.event("vote", name=candidate.name, **vote)
     return vote

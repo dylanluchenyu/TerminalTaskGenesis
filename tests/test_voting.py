@@ -8,7 +8,7 @@ from threading import Barrier
 from unittest.mock import patch
 
 from test_evidence import Bound
-from test_pipeline import Author, FixtureRuntime
+from test_pipeline import Author, FixtureRuntime, ShellFix
 
 from terminaltaskgenesis.agents.prompts import SOLUTION_JUDGE
 from terminaltaskgenesis.agents.voting import tally
@@ -177,6 +177,97 @@ class VotingTests(unittest.TestCase):
                 self.assertEqual(
                     request["experiments"][0]["script"], records[request["judge_id"] - 1]["script"]
                 )
+
+    def check_uppercase(self, sample, *, report=True, runtime=None, until="solutions"):
+        task = ShellFix()
+        # This solution handles common examples but leaves q unchanged.
+        task.wrong = """echo 'echo "$1" | tr a-pr-z A-PR-Z' > scripts/title.sh"""
+        task.checks = {"upper": task.initial["upper"] + ' && test "$(sh scripts/title.sh quiz)" = QUIZ'}
+
+        def model(role, prompt, inputs):
+            answer = task(role, prompt, inputs)
+            if role != "solution_judge" or inputs["script"] != task.wrong:
+                return answer
+            if "confirm_rule" in inputs:
+                self.assertEqual(inputs["confirm_rule"], "upper")
+                self.assertNotEqual(inputs["judge_id"], 1)
+                self.assertTrue({"ballots", "claims", "reasons", "verifier", "plan"}.isdisjoint(inputs))
+                answer["rules"]["upper"]["in_scope"] = sample.isalpha()
+            elif inputs["judge_id"] == 1:
+                if "run" in answer:
+                    answer["run"]["upper"] = dict(
+                        script=f'sh "$1" {sample}', reference=f"echo {sample} | tr a-z A-Z"
+                    )
+                elif report:
+                    answer["rules"]["upper"]["counterexample"] = True
+            return answer
+
+        pipeline = Pipeline(
+            self.root / "run", "Labels", model, sources=[self.source], runtime=runtime or FixtureRuntime()
+        )
+        result = pipeline.run(0, until)
+        self.ctx = pipeline.ctx
+        self.author = task
+        return result, self.ctx.candidates[2].vote
+
+    def test_confirmed_counterexample_overrides_two_passes_and_reaches_refinement(self):
+        result, vote = self.check_uppercase("quiz", until=None)
+        self.assertEqual(result["result"], "accepted", result)
+        self.assertEqual([b["status"] for b in vote["ballots"]], [FAIL, PASS, PASS])
+        self.assertEqual(vote["rules"], {"upper": FAIL})
+        self.assertEqual(vote["status"], FAIL)
+        (check,) = vote["counterexamples"]
+        self.assertEqual(check["rerun"]["probe"]["output"], "qUIZ")
+        self.assertEqual(check["rerun"]["reference"]["output"], "QUIZ")
+        self.assertEqual(check["status"], FAIL)
+        repair = next(i for role, i in self.author.calls if role == "refinement")
+        case = next(s for s in repair["submissions"] if s["name"] == "trial-0-3")
+        self.assertEqual(case["vote"]["counterexamples"], [check])
+        self.assertIn("trial-0-3", repair["diagnosis"]["false_positives"])
+
+    def test_ordinary_dissent_keeps_the_majority(self):
+        _, vote = self.check_uppercase("quiz", report=False)
+        self.assertEqual([b["status"] for b in vote["ballots"]], [FAIL, PASS, PASS])
+        self.assertEqual(vote["status"], PASS)
+        self.assertFalse(vote["counterexamples"])
+
+    def test_out_of_scope_counterexample_remains_unknown(self):
+        _, vote = self.check_uppercase("q1")
+        self.assertEqual(vote["rules"], {"upper": UNKNOWN})
+        self.assertEqual(vote["status"], UNKNOWN)
+        self.assertFalse(vote["counterexamples"][0]["finding"]["in_scope"])
+
+    def test_non_reproducible_counterexample_remains_unknown(self):
+        class ChangedReading(FixtureRuntime):
+            def execute(self, image, script, **kwargs):
+                folder = kwargs.get("experiment")
+                if folder and folder.parent.name == "step-1" and 'sh "$1" quiz' in script:
+                    script = 'printf "TTG_VALUE\\nQUIZ\\n"'
+                return super().execute(image, script, **kwargs)
+
+        _, vote = self.check_uppercase("quiz", runtime=ChangedReading())
+        self.assertEqual(vote["status"], UNKNOWN)
+        self.assertIn("did not reproduce", vote["counterexamples"][0]["error"])
+        self.assertFalse(any("confirm_rule" in i for role, i in self.author.calls))
+
+    def test_counterexample_without_executable_support_cannot_override_to_fail(self):
+        def flag(inputs, answer):
+            if inputs["judge_id"] == 1:
+                answer["rules"]["delay"].update(status=FAIL, counterexample=True)
+            return answer
+
+        self.generate(flag)
+        vote = self.ctx.candidates[0].vote
+        self.assertEqual(vote["status"], UNKNOWN)
+        self.assertEqual(vote["counterexamples"][0]["status"], UNKNOWN)
+        self.assertFalse(any("confirm_rule" in i for role, i in self.author.calls))
+
+    def test_confirmed_violation_settles_verdict_without_filling_in_other_rules(self):
+        ballots = [dict(labels={"a": PASS, "b": UNKNOWN}, status=UNKNOWN)] * 3
+        vote = tally(ballots, ["a", "b"], [{"rule": "a", "status": FAIL}])
+        self.assertEqual(vote["status"], FAIL)
+        self.assertEqual(vote["rules"], {"a": FAIL, "b": UNKNOWN})
+        self.assertEqual(vote["disputed"], ["b"])
 
     def test_unexecuted_and_invented_evidence_cannot_receive_votes(self):
         def skip(inputs, answer):
