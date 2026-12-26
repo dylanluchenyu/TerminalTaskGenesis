@@ -1,6 +1,8 @@
 """Exercise both voting rounds with actual executions and scripted independent reviewers."""
 
 import json
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,7 +10,7 @@ from threading import Barrier
 from unittest.mock import patch
 
 from test_evidence import Bound
-from test_pipeline import Author, FixtureRuntime, ShellFix
+from test_pipeline import Author, FixtureRuntime, offline_requests, ShellFix
 
 from terminaltaskgenesis.agents.prompts import SOLUTION_JUDGE
 from terminaltaskgenesis.agents.voting import tally
@@ -20,6 +22,7 @@ from terminaltaskgenesis.runtime import Docker, Result
 
 class VotingTests(unittest.TestCase):
     def setUp(self):
+        offline_requests(self)
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -95,7 +98,8 @@ class VotingTests(unittest.TestCase):
         self.assertLess(max(e["seq"] for e in actions if e["label"].startswith("dev-")), first_edit)
         requests = [i for k, i in self.author.calls if k == "solution_judge"]
         self.assertEqual(len(requests), 48)
-        self.assertEqual(requests[0]["artifacts"]["delay.txt"]["preview"], "10\n")
+        first = next(r for r in requests if r["script"] == self.author.solve)
+        self.assertEqual(first["artifacts"]["delay.txt"]["preview"], "10\n")
         self.assertEqual({p for k, p in self.author.prompts if k == "solution_judge"}, {SOLUTION_JUDGE})
         for request in requests:
             self.assertEqual(
@@ -149,10 +153,26 @@ class VotingTests(unittest.TestCase):
         self.assertIn("--workdir=/app", create)
         self.assertIn(f"SUBMISSION=/{name}", create)
         self.assertIn("public-image", create)
-        self.assertEqual(copy, ("cp", str(self.root.resolve()), f"{name}:/{name}"))
+        self.assertEqual(copy, ("cp", "-a", "-", f"{name}:/"))
         self.assertEqual(start, ("start", "-a", name))
         self.assertEqual(inspect[-1], name)
         self.assertEqual(cleanup, ("rm", "-fv", name))
+
+    def test_docker_transfer_preserves_private_mode_under_container_ownership(self):
+        import tarfile
+
+        self.source.chmod(0o600)
+        original = self.source.stat()
+        for dest in ("app", "experiment"):
+            def inspect(*args, stdin):
+                with tarfile.open(fileobj=stdin, mode="r") as archive:
+                    item = archive.getmember(f"{dest}/{self.source.name}")
+                    self.assertEqual((item.uid, item.gid, item.mode & 0o777), (0, 0, 0o600))
+                    self.assertEqual(archive.extractfile(item).read(), self.source.read_bytes())
+
+            with patch.object(Docker, "cli", side_effect=inspect):
+                Docker().upload("container", self.root, dest)
+        self.assertEqual(self.source.stat().st_mode, original.st_mode)
 
     def test_experiments_see_private_copies_and_only_their_own_results(self):
         def design(inputs, answer):
@@ -219,6 +239,7 @@ class VotingTests(unittest.TestCase):
         (check,) = vote["counterexamples"]
         self.assertEqual(check["rerun"]["probe"]["output"], "qUIZ")
         self.assertEqual(check["rerun"]["reference"]["output"], "QUIZ")
+        self.assertEqual(check["rerun"]["first_difference"], 0)
         self.assertEqual(check["status"], FAIL)
         repair = next(i for role, i in self.author.calls if role == "refinement")
         case = next(s for s in repair["submissions"] if s["name"] == "trial-0-3")
@@ -385,8 +406,121 @@ class VotingTests(unittest.TestCase):
         self.assertEqual(len(self.ctx.valid_solutions), 1)
         self.assertTrue(any(e["action"] == "duplicate" for e in self.ctx.history))
 
+    def test_invalid_trial_script_or_done_never_reaches_the_runtime(self):
+        from terminaltaskgenesis.agents.solutions import execute_trials
+
+        self.generate(lambda _, answer: answer, until="environment")
+        for script, done in [(" \n", True), (None, True), ("echo x\0", True), (":", 1), (":", "true")]:
+            with self.subTest(script=script, done=done), patch.object(self.ctx.runtime, "execute") as execute:
+                execute.side_effect = AssertionError("Ran an invalid solution")
+                self.ctx.model = lambda *_: {"script": script, "done": done}
+                self.assertEqual(list(execute_trials(self.ctx, 1)), [])
+                self.assertEqual(self.ctx.history[-1]["action"], "trial_error")
+                execute.assert_not_called()
+
+    def test_all_mutation_targets_and_edits_are_checked_before_execution(self):
+        from terminaltaskgenesis.agents.solutions import generate_cases
+        from terminaltaskgenesis.core import Problem, Submission
+
+        self.author = Author()
+        self.generate(lambda _, answer: answer, until="environment")
+        parents = [
+            Submission(
+                name, ":", self.root, dict.fromkeys(self.ctx.rules, PASS), {}, 0, "solution",
+                vote={"status": PASS},
+            )
+            for name in ("first", "second")
+        ]
+        edit = {"edit": "echo change", "description": "Change a record"}
+        for responses in [
+            [{"colors": edit}],
+            [{"colors": edit, "count": edit, "extra": edit}],
+            [{"colors": edit, "count": dict(edit, edit=" ")}],
+            [{"colors": edit, "count": dict(edit, edit="echo x\0")}],
+            [{"colors": edit, "count": dict(edit, description="")}],
+            [{"colors": edit, "count": dict(edit, extra=True)}],
+            [{"colors": edit}, {"count": None}],
+        ]:
+            with self.subTest(responses=responses), patch.object(self.ctx.runtime, "execute") as execute:
+                execute.side_effect = AssertionError("Ran a mutation before validating the batch")
+                self.ctx.candidates = parents[: len(responses)]
+                replies = iter(responses)
+                self.ctx.model = lambda *_: {"cases": next(replies)}
+                with self.assertRaises(Problem) as failure:
+                    generate_cases(self.ctx, "dev")
+                self.assertEqual(failure.exception.target, "solutions")
+                execute.assert_not_called()
+
+    def test_unsupported_capture_keeps_only_that_mutation_pending(self):
+        author = Author()
+        runtime = FixtureRuntime()
+        execute = runtime.execute
+        rejected = "held-0-mutation-colors"
+
+        def capture_with_link(*args, **kwargs):
+            capture = kwargs.get("capture")
+            if capture and capture.parent.name == rejected:
+                capture.mkdir(parents=True)
+                (capture / "link").symlink_to("missing")
+                digest(capture)  # Docker checks the snapshot before returning a result.
+            return execute(*args, **kwargs)
+
+        pipeline = Pipeline(
+            self.root / "run", "Queue", author, sources=[self.source], runtime=runtime, solutions=2
+        )
+        with patch.object(runtime, "execute", capture_with_link):
+            result = pipeline.run(retries=1)
+        self.assertEqual(result["result"], "accepted", result)
+        self.assertEqual(result["history"][0]["target"], "validation")
+        history = pipeline.ctx.history
+        pending = [e["pending"] for e in history if e["action"] == "case_set" and e["split"] == "held"]
+        self.assertEqual(pending, [["colors"], []])
+        (skipped,) = [e for e in history if e["action"] == "mutation_unavailable"]
+        self.assertEqual((skipped["name"], skipped["split"], skipped["rule"]), (rejected, "held", "colors"))
+        self.assertIn("Unexpected symlink", skipped["reason"])
+        self.assertFalse(any(e["action"] == "vote" and e["name"] == rejected for e in history))
+        requests = [x["targets"] for role, x in author.calls if role == "cases" and x["split"] == "held"]
+        self.assertEqual(requests, [["colors"], ["count"], ["colors"]])
+        self.assertEqual(
+            {c.name for c in pipeline.ctx.holdout}, {"held-0-mutation-count", "held-1-mutation-colors"}
+        )
+
+    def test_other_mutation_capture_value_errors_propagate(self):
+        from terminaltaskgenesis.agents.solutions import generate_cases
+
+        self.generate(lambda _, answer: answer, until="solutions")
+        with patch.object(self.ctx.runtime, "execute", side_effect=ValueError("invalid exit code")):
+            with self.assertRaisesRegex(ValueError, "invalid exit code"):
+                generate_cases(self.ctx, "held")
+
     def test_three_seats_default_to_auditor(self):
         model = Model("writer", "reader", "http://localhost:4040/v1")
         self.assertEqual(model.judge_models, ("reader",) * 3)
         with self.assertRaises(ValueError):
             Model("writer", "reader", "http://localhost:4040/v1", judge_models=["a", "b"])
+
+
+class DockerOutputTests(unittest.TestCase):
+    def output(self, data, *, probe=True):
+        run = subprocess.run
+
+        def emit(args, **kwargs):
+            if args[1] != "start":
+                return subprocess.CompletedProcess(args, 0, b"0")
+            source = f"import sys; sys.stdout.buffer.write({data!r})"
+            return run([sys.executable, "-B", "-c", source], **kwargs)
+
+        with patch("subprocess.run", emit), patch("shutil.which", return_value="docker"):
+            with patch.object(Docker, "upload"):
+                experiment = "artifacts" if probe else None
+                return Docker().execute("fixture", ":", experiment=experiment).output
+
+    def test_cli_preserves_literal_line_endings(self):
+        text = "TTG_VALUE\nα\r\nβ\rγ\n"
+        self.assertEqual(self.output(text.encode()), text)
+
+    def test_invalid_utf8_cannot_match_a_literal_replacement_character(self):
+        self.assertEqual(self.output("�".encode()), "�")
+        with self.assertRaisesRegex(RuntimeError, "invalid UTF-8"):
+            self.output(b"TTG_VALUE\n\xff")
+        self.assertEqual(self.output(b"log:\xff", probe=False), "log:�")

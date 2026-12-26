@@ -1,10 +1,14 @@
 """Route to the earliest evidenced cause. Model review cannot waive a failed check."""
 
-from ..core import FAIL, PASS, STAGES, Problem, nonempty, verdict
+import re
+from typing import Optional
+
+from ..core import FAIL, PASS, STAGES, Problem, Run, nonempty, verdict
 from .prompts import REVIEW
 
 
-def decide(report, issues, rules):
+def decide(report: Optional[dict], issues: list[Problem], rules: list[str]) -> dict:
+    """Return acceptance only for a complete validation report, otherwise route a retry."""
     if report and report["pending"]:
         issues = issues + [Problem("solutions", f"Collect missing evidence for {report['pending']}")]
     if report and report["discrepancies"]:
@@ -46,10 +50,15 @@ def decide(report, issues, rules):
 
 
 class TrajectoryJudge:
-    def run(self, ctx, report):
+    def run(self, ctx: Run, report: Optional[dict]) -> dict:
+        """Review the trajectory and optional validation report, then return a decision with evidence."""
         current = [e for e in ctx.history if e["attempt"] == ctx.attempt]
         issues = [Problem(e["target"], e["reason"]) for e in current if e["action"] == "failure"]
         last = current[-1]["stage"] if issues else "validation"
+        # A rejected proposal is evidence for review, never an approved downstream plan.
+        proposed = ctx.proposed_plan if last == "planning" else {}
+        spec = proposed.get("task_specification", {})
+        spec = spec if isinstance(spec, dict) else {}
         cited = []
         ctx.event("start")
         try:
@@ -57,10 +66,10 @@ class TrajectoryJudge:
                 "judge",
                 REVIEW,
                 topic=ctx.topic,
-                instruction=ctx.instruction,
+                instruction=spec.get("instruction", "") if proposed else ctx.instruction,
                 idea=ctx.idea,
-                plan=ctx.plan,
-                rubric=ctx.rubric if ctx.plan else None,
+                plan=proposed or ctx.plan,
+                rubric=proposed.get("refined_rubric") if proposed else (ctx.rubric if ctx.plan else None),
                 workspace=ctx.workspace,
                 trajectory=list(ctx.history),
                 report=report,
@@ -69,7 +78,14 @@ class TrajectoryJudge:
             )
             if not isinstance(review["issues"], list):
                 raise ValueError("Judge must supply a list of issues")
+            terms = (spec.get("requirements"), proposed.get("refined_rubric")) if proposed else (
+                (ctx.requirements, ctx.draft) if ctx.plan else ()
+            )
+            known = {key for group in terms if isinstance(group, dict) for key in group}
+            reviewed = []
             for item in review["issues"]:
+                if not isinstance(item, dict):
+                    raise ValueError("Each judge issue must be an object")
                 target = item["target"]
                 if target not in STAGES[:-1] or STAGES.index(target) > STAGES.index(last):
                     raise ValueError("Judge selected an unavailable stage")
@@ -78,8 +94,7 @@ class TrajectoryJudge:
                     and nonempty(item["counterevidence"])
                     and nonempty(item["next_experiment"])
                     and isinstance(item["rules"], list)
-                    and set(item["rules"])
-                    <= (ctx.requirements.keys() | ctx.draft.keys() if ctx.plan else set())
+                    and all(nonempty(rule) and rule in known for rule in item["rules"])
                     and isinstance(item["events"], list)
                     and item["events"]
                     and all(type(seq) is int and 1 <= seq <= current[-1]["seq"] for seq in item["events"])
@@ -87,14 +102,39 @@ class TrajectoryJudge:
                     raise ValueError(
                         "Judge issue needs known rules, trajectory citations and a next experiment"
                     )
-                issues.append(Problem(target, item["reason"] + ". Next: " + item["next_experiment"]))
+                reviewed.append(Problem(target, item["reason"] + ". Next: " + item["next_experiment"]))
+            ctx.event("review", issues=review["issues"])
             cited = review["issues"]
-            ctx.event("review", issues=cited)
+            issues.extend(reviewed)
         except (RuntimeError, ValueError, OSError, KeyError, IndexError, TypeError) as exc:
             ctx.event("review_error", reason=str(exc))
             if not issues:
                 issues.append(Problem("validation", f"Inconclusive review: {exc}"))
         result = decide(report, issues, ctx.rules if report else [])
+        if result.get("target") == "environment" and any(
+            e["action"] == "failure" and e["target"] == "environment" for e in current
+        ):
+            # The mandatory failure wins ties. Keep one grounded suggestion from the validated review.
+            plan = ctx.plan["environment_plan"]
+            for item in cited:
+                if item["target"] != "environment":
+                    continue
+                hint = item["next_experiment"].strip()
+                names = {
+                    word.rstrip(".").removeprefix("/app/").removeprefix("./")
+                    for word in re.findall(r"[\w./+-]+", hint)
+                }
+                paths = {s for s in names if "/" in s or "." in s} - {"/app", "/bin/sh"}
+                if paths - plan["files"].keys() or re.search(
+                    r"\b(skip|omit|delete|remove|bypass|ignore|disable|do not)\b", hint, re.I
+                ):
+                    continue
+                if names & plan["files"].keys() or "smoke" in names or any(
+                    re.search(rf"(?<![\w-]){re.escape(dep)}(?![\w-])", hint) for dep in plan["dependencies"]
+                ):
+                    if hint not in result["reason"]:
+                        result["reason"] += " Next (within the existing plan): " + hint
+                    break
         if result.get("target") == "refinement" and ctx.grader is not ctx.initial:
             ctx.grader = ctx.initial
             ctx.final_rubric = {}
@@ -136,4 +176,18 @@ class TrajectoryJudge:
                 rules.update(item["rules"])
         if rules:
             result["rules"] = sorted(rules)
+        if result.get("target") == "solutions" and (
+            any(item["target"] == "solutions" for item in cited)
+            or any(e.get("reason") == "No new independently confirmed solution on retry" for e in current)
+        ):
+            result["fresh_solution"] = True
+        if result.get("target") and any(
+            e["stage"] == "validation" and e.get("role") == "cases" for e in ctx.history
+        ):
+            # Full review text stays in the trajectory. A reviewer has now seen private holdouts.
+            public = sorted(rules & set(ctx.rules))
+            reason = f"Recheck {result['target']} against the public requirements after validation."
+            if public:
+                reason += " Affected rules: " + ", ".join(public)
+            result["reason"] = reason
         return result

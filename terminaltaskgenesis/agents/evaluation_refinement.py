@@ -2,7 +2,7 @@
 
 from difflib import unified_diff
 
-from ..core import FAIL, PASS, UNKNOWN, Problem, digest, nonempty, require, save, verdict
+from ..core import FAIL, PASS, UNKNOWN, Problem, nonempty, require, save, verdict
 from ..task import freeze
 from .initial_verifier import check_boundaries, compile_suite, grade
 from .prompts import repair
@@ -12,7 +12,7 @@ def compare(ctx, suite, cases, target):
     rows = []
     for c in cases:
         require(
-            digest(c.artifacts) == c.outputs, "solutions", f"Submission {c.name} changed after measurement"
+            c.unchanged(), "solutions", f"Submission {c.name} changed after measurement"
         )
         require(
             c.vote.get("status") in (PASS, FAIL)
@@ -165,7 +165,8 @@ def record_revision(ctx, spec, diagnosis):
     require(
         changed <= reasons.keys() and (not diff or reasons),
         "refinement",
-        "Explain every changed rubric item, check or fixture",
+        "Explain every changed rubric item, check or fixture. Missing reasons for "
+        + (", ".join(sorted(changed - reasons.keys())) or "changed fixtures"),
     )
     change = dict(
         diff=diff,
@@ -190,7 +191,8 @@ def diagnose(ctx, rows, filename, action):
 
 
 class EvaluationRefinement:
-    def run(self, ctx):
+    def run(self, ctx) -> None:
+        """Compare confirmed development and regression labels, then freeze the corrected suite."""
         require(ctx.development, "solutions", "Missing finalized development set")
         cases = [*ctx.development, *ctx.regressions]
         ctx.grader = ctx.initial
@@ -242,8 +244,18 @@ class EvaluationRefinement:
             if "need_evidence" in spec:
                 key = spec["need_evidence"]
                 require(key in ctx.rules, "refinement", "Unknown evidence request")
-                ctx.event("need_evidence", rule=key)
-                ctx.extra_target = key
+                errors = diagnosis["rule_errors"].get(key, {})
+                disputed = [name for group in errors.values() for name in group]
+                name = spec.get("submission")
+                if not name and len(disputed) == 1:
+                    name = disputed[0]
+                if name:
+                    require(name in confirmed, "refinement", "Recheck a known submission")
+                    ctx.review_request = (name, key)
+                else:
+                    require(not disputed, "refinement", "Identify the disputed submission to recheck")
+                    ctx.extra_target = key
+                ctx.event("need_evidence", rule=key, submission=name)
                 raise Problem("solutions", f"Recheck {key} with fresh judge experiments")
             ctx.grader = compile_suite(ctx, spec, "revision")
             record_revision(ctx, spec, diagnosis)

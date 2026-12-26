@@ -3,12 +3,18 @@
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
+import tarfile
 import tempfile
+from threading import BoundedSemaphore
 from uuid import uuid4
 
 from .core import digest, relative
+
+# All topics in this process share the Docker budget, including builds and cleanup.
+_DOCKER_SLOTS = BoundedSemaphore(3)
 
 
 @dataclass
@@ -17,36 +23,52 @@ class Result:
     output: str
 
 
-def dockerfile(workspace, private=False):
+def dockerfile(workspace, private=False, artifacts=()):
     install = workspace["install"].strip()
     recipe = [f"FROM {workspace['base_image']}", "WORKDIR /app"]
     if install:
         recipe.append("RUN " + json.dumps(["/bin/sh", "-ec", install]))
+    if private:
+        # Harbor uploads each declared path into an existing parent directory.
+        parents = {str((Path("/app") / relative(path)).parent) for path in artifacts}
+        if parents - {"/app"}:
+            recipe.append("RUN " + json.dumps(["mkdir", "-p", *sorted(parents - {"/app"})]))
     recipe.append("COPY . /tests/" if private else "COPY workspace/ /app/")
     return "\n".join(recipe) + "\n"
 
 
+def stage_submission(artifacts):
+    """Overlay a separate submission on pristine inputs in the current workspace."""
+    # Remove starter versions even when their submitted replacements are missing.
+    paths = shlex.join("./" + relative(path) for path in artifacts)
+    return f'rm -rf -- {paths}\ncp -Rp "$SUBMISSION/." .\n'
+
+
 class Docker:
-    def cli(self, *args, timeout=90, check=True):
+    def cli(self, *args, timeout=90, check=True, stdin=None, strict_utf8=False):
         if not shutil.which("docker"):
             raise RuntimeError(
                 "Docker is required for workspace execution. Use --until planning for a draft."
             )
         proc = subprocess.run(
             ["docker", *args],
+            stdin=stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
             timeout=timeout,
         )
-        result = Result(proc.returncode, proc.stdout[-5000:])
+        # Preserve literal CR and CRLF. Only diagnostic logs may replace invalid bytes.
+        try:
+            output = proc.stdout.decode("utf-8", errors="strict" if strict_utf8 else "replace")
+        except UnicodeDecodeError as exc:
+            raise RuntimeError(f"docker {args[0]} returned invalid UTF-8 at byte {exc.start}") from exc
+        result = Result(proc.returncode, output[-5000:])
         if check and result.code:
             raise RuntimeError(f"docker {args[0]} failed: {result.output}")
         return result
 
     def build(self, folder, log, fresh=False):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _DOCKER_SLOTS, tempfile.TemporaryDirectory() as tmp:
             iid = Path(tmp) / "image"
             flags = ["--no-cache"] if fresh else []
             result = self.cli(
@@ -57,58 +79,75 @@ class Docker:
                 raise RuntimeError(result.output)
             return iid.read_text().strip()
 
+    def upload(self, name, source, destination):
+        # Keep file modes (including 0600), but never import the host user's UID.
+        def owner(info):
+            if not (info.isdir() or info.isfile()):
+                raise ValueError(f"Unexpected artifact type: {info.name}")
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            return info
+
+        with tempfile.TemporaryFile() as stream:
+            with tarfile.open(fileobj=stream, mode="w") as archive:
+                archive.add(source, arcname=destination, filter=owner)
+            stream.seek(0)
+            self.cli("cp", "-a", "-", name + ":/", stdin=stream)
+
     def execute(self, image, script, *, capture=None, outputs=(), submission=None, experiment=None):
-        name = "terminaltaskgenesis-" + uuid4().hex
-        # A judge sees the public image and an isolated copy of the submitted files.
-        # Keeping them separate preserves both missing files and the original inputs.
-        location = f"/{name}"
-        options = ["--env", f"SUBMISSION={location}"] if experiment is not None else []
-        self.cli(
-            "create",
-            *options,
-            "--name",
-            name,
-            "--network=none",
-            "--memory=1g",
-            "--pids-limit=128",
-            "--cpus=1",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            "--workdir=/app",
-            "--entrypoint=/bin/sh",
-            image,
-            "-ec",
-            script,
-        )
-        try:
-            if submission is not None:
-                self.cli("cp", str(submission.resolve()) + "/.", name + ":/app/")
-            if experiment is not None:
-                self.cli("cp", str(experiment.resolve()), name + ":" + location)
-            result = self.cli(
-                "start",
-                "-a",
-                name,
-                check=False,
-                timeout=90 if submission is not None or experiment is not None else 600,
-            )
-            result.code = int(self.cli("inspect", "--format", "{{.State.ExitCode}}", name).output)
-            if capture is not None:
-                capture.mkdir(parents=True)
-                for path in outputs:
-                    dest = capture / relative(path)
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    copy = self.cli("cp", name + ":/app/" + path, str(dest), check=False)
-                    if (
-                        copy.code
-                        and "could not find" not in copy.output.lower()
-                        and "no such" not in copy.output.lower()
-                    ):
-                        raise RuntimeError(copy.output)
-                    digest(capture)
-            return result
-        finally:
-            self.cli("rm", "-fv", name, check=False)
+        with _DOCKER_SLOTS:
+            name = "terminaltaskgenesis-" + uuid4().hex
+            # A judge sees the public image and an isolated copy of the submitted files.
+            # Keeping them separate preserves both missing files and the original inputs.
+            location = f"/{name}"
+            options = ["--env", f"SUBMISSION={location}"] if experiment is not None else []
+            # A create timeout can leave the named container on the daemon.
+            try:
+                self.cli(
+                    "create",
+                    *options,
+                    "--name",
+                    name,
+                    "--network=none",
+                    "--memory=1g",
+                    "--pids-limit=128",
+                    "--cpus=1",
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges",
+                    "--workdir=/app",
+                    "--entrypoint=/bin/sh",
+                    image,
+                    "-ec",
+                    script,
+                )
+                source = experiment if experiment is not None else submission
+                if source is not None:
+                    self.upload(name, source, name if experiment is not None else "app")
+                result = self.cli(
+                    "start",
+                    "-a",
+                    name,
+                    check=False,
+                    strict_utf8=experiment is not None,
+                    timeout=90 if submission is not None or experiment is not None else 600,
+                )
+                result.code = int(self.cli("inspect", "--format", "{{.State.ExitCode}}", name).output)
+                if capture is not None:
+                    capture.mkdir(parents=True)
+                    for path in outputs:
+                        dest = capture / relative(path)
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        copy = self.cli("cp", name + ":/app/" + path, str(dest), check=False)
+                        if (
+                            copy.code
+                            and "could not find" not in copy.output.lower()
+                            and "no such" not in copy.output.lower()
+                        ):
+                            raise RuntimeError(copy.output)
+                        digest(capture)
+                return result
+            finally:
+                self.cli("rm", "-fv", name, check=False)
 
 
 def build(ctx, folder, label, fresh=False):
@@ -120,6 +159,11 @@ def build(ctx, folder, label, fresh=False):
 
 def execute(ctx, image, script, label, **kwargs):
     ctx.event("command", label=label, command=script, image=image)
-    result = ctx.runtime.execute(image, script, **kwargs)
+    try:
+        result = ctx.runtime.execute(image, script, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        # A different worker may have logged the latest command.
+        exc.execution_label = label
+        raise
     ctx.event("result", label=label, exit_code=result.code, output=result.output)
     return result

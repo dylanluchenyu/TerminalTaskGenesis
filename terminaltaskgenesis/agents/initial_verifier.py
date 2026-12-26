@@ -6,25 +6,47 @@ import subprocess
 from decimal import Decimal
 
 from .. import runtime
-from ..core import Problem, Suite, nonempty, require, write_files
+from ..core import Problem, Suite, require, shell_script, write_files
 from .planning import accepts_number, number, numeric_limits
 from .prompts import WRITE
 
 
-def wrapper(rules):
+def wrapper(rules, artifacts):
     # Harbor reads reward.txt. The coordinator records each rule's result.
     return (
         r"""#!/bin/sh
 set -eu
-TESTS_DIR=$(cd "$(dirname "$0")" && pwd)
-export TESTS_DIR
+bundle=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export TESTS_DIR="$work/tests"
 logs=${VERIFIER_LOG_DIR:-/logs/verifier}
 mkdir -p "$logs"
-cd "${APP_DIR:-/app}"
+SUBMISSION=$(cd "${APP_DIR:-/app}" && pwd -P)
+cp -Rp "$bundle/inputs" "$work/base"
+(
+    cd "$work/base"
+"""
+        + runtime.stage_submission(artifacts)
+        + r""")
+# Harbor uploads may carry host IDs. Match the verifier user on the private copy.
+uid=$(id -u)
+find "$work/base" ! -user "$uid" -exec chown -h "$uid:$(id -g)" {} +
+# Keep custom source directories intact. Absolute reruns in the container require /app.
+if [ "$SUBMISSION" = /app ]; then
+    cd /app
+else
+    export APP_DIR="$work/app"
+    mkdir "$APP_DIR"
+    cd "$APP_DIR"
+fi
 reward=1
 for id in """
         + " ".join(rules)
         + r"""; do
+    rm -rf ./* ./.[!.]* ./..?* "$TESTS_DIR"
+    cp -Rp "$work/base/." .
+    cp -Rp "$bundle" "$TESTS_DIR"
     rc=0
     check="$TESTS_DIR/checks/$id.sh"
     compare="$TESTS_DIR/comparisons/$id.sh"
@@ -51,7 +73,8 @@ printf '%s\n' "$reward" > "$logs/reward.txt"
     )
 
 
-def compile_suite(ctx, spec, label):
+def compile_suite(ctx, spec: dict, label: str) -> Suite:
+    """Build checks, numeric comparisons and text fixtures. Only initial drafts may have ID gaps."""
     require(
         isinstance(spec["checks"], dict)
         and spec["checks"]
@@ -60,7 +83,7 @@ def compile_suite(ctx, spec, label):
             if label == "initial"
             else set(spec["checks"]) == set(ctx.rules)
         )
-        and all(nonempty(s) for s in spec["checks"].values()),
+        and all(shell_script(s) for s in spec["checks"].values()),
         ctx.stage,
         "Initial checks must use known IDs"
         if label == "initial"
@@ -72,7 +95,7 @@ def compile_suite(ctx, spec, label):
         isinstance(comparisons, dict)
         and comparisons.keys() == numeric
         and numeric <= spec["checks"].keys()
-        and all(nonempty(s) for s in comparisons.values()),
+        and all(shell_script(s) for s in comparisons.values()),
         ctx.stage,
         f"Provide a measurement and a comparison script for each public numeric target: {sorted(numeric)}",
     )
@@ -88,9 +111,9 @@ def compile_suite(ctx, spec, label):
         write_files(folder / "comparisons", {name + ".sh": body for name, body in comparisons.items()})
     write_files(folder / "fixtures", fixtures)
     shutil.copytree(ctx.environment / "workspace", folder / "inputs")
-    (folder / "Dockerfile").write_text(runtime.dockerfile(ctx.workspace, private=True))
+    (folder / "Dockerfile").write_text(runtime.dockerfile(ctx.workspace, private=True, artifacts=ctx.artifacts))
     runner = folder / "test.sh"
-    runner.write_text(wrapper(spec["checks"]))
+    runner.write_text(wrapper(spec["checks"], ctx.artifacts))
     runner.chmod(0o755)
     return Suite(spec, runtime.build(ctx, folder, label), folder)
 
@@ -163,16 +186,40 @@ def grade(ctx, suite, artifact_dir, name, target="verifier"):
 
 
 class InitialVerifier:
-    def run(self, ctx):
+    def run(self, ctx) -> None:
+        """Build ctx.initial from the public workspace and draft, then test numeric boundaries."""
+        # Retry reasons can contain submissions, private readings and trajectory paths.
+        feedback = None
+        previous = ctx.initial.files if ctx.initial and not ctx.regressions else None
+        if ctx.repair_reason:
+            rules = sorted(ctx.requirements.keys() & set(ctx.feedback.get("rules", [])))
+            feedback = "Recheck the public conditions and checker exits."
+            for event in reversed(ctx.history):
+                if event["attempt"] != ctx.attempt - 1:
+                    continue
+                if event["action"] == "checker_error":
+                    # Keep the failed suite on disk without seeding its broken control flow.
+                    previous = None
+                    feedback = (
+                        "A checker aborted. Rebuild from the public conditions. For each tool invoked "
+                        "on submitted data, separate malformed or incomplete input (exit 1) from "
+                        "failure of the checker itself (exit 2). Never forward arbitrary tool exits."
+                    )
+                    break
+                if event["action"] == "boundary_check" and event["expected_exit"] != event["exit_code"]:
+                    feedback = "A numeric comparison disagreed with a published boundary."
+                    break
+            if rules:
+                feedback += " Affected rules: " + ", ".join(rules)
         spec = ctx.ask(
             "verifier",
             WRITE,
             instruction=ctx.instruction,
             workspace={k: ctx.workspace[k] for k in ("files", "base_image", "install")},
             refined_rubric=ctx.draft,
-            previous=ctx.initial.files if ctx.initial else None,
-            regressions=[c.evidence() for c in ctx.regressions],
-            feedback=ctx.repair_reason,
+            previous=previous,
+            regressions=sorted({c.rule for c in ctx.regressions if c.rule in ctx.requirements}),
+            feedback=feedback,
         )
         ctx.initial = compile_suite(ctx, spec, "initial")
         ctx.grader = ctx.initial

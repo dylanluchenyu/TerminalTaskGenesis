@@ -1,24 +1,58 @@
 """Select a real workflow using search observations, never a benchmark task bank."""
 
+import re
+
 from .. import web
 from ..core import nonempty, require, save
 from .prompts import SEARCH, SELECT
 
 
+def literal_quote(text, quote):
+    """Recover only omitted pairs of inline Markdown delimiters in a unique prose excerpt."""
+    if quote in text:
+        return quote
+    if "`" not in text or len(quote.split()) > 24:
+        return ""
+    plain, needle = text.replace("`", ""), quote.replace("`", "")
+    start = plain.find(needle)
+    if not needle or start < 0 or plain.find(needle, start + 1) >= 0:
+        return ""
+
+    # Use the normalized text only to locate a contiguous slice of the actual source.
+    positions = [i for i, char in enumerate(text) if char != "`"]
+    left, right = positions[start], positions[start + len(needle) - 1] + 1
+    if left and text[left - 1] == "`":
+        left -= 1
+    if text[right : right + 1] == "`":
+        right += 1
+    excerpt = text[left:right]
+    line = text[:left].rsplit("\n", 1)[-1]
+    if "``" in text or "~~~" in text or "\n" in excerpt:
+        return ""
+    if line.count("`") % 2 or line.startswith(("    ", "\t")):
+        return ""
+
+    # Each complete inline term may keep both delimiters or lose both. Everything else is literal.
+    pieces = re.split(r"(?<![\w\\`])`(\w+(?: \w+)*(?:\(\))?)`(?![\w`])", excerpt)
+    pattern = "".join(
+        f"(?:`{re.escape(part)}`|{re.escape(part)})" if i % 2 else re.escape(part)
+        for i, part in enumerate(pieces)
+    )
+    return excerpt if re.fullmatch(pattern, quote) else ""
+
+
 class ResearchAgent:
-    def run(self, ctx):
+    def run(self, ctx) -> None:
+        """Read local sources or search for ctx.topic and store the cited proposal in ctx.idea."""
         if ctx.sources:
-            report = {
-                "sources": [
-                    {
-                        "id": f"S{i}",
-                        "site": "local",
-                        "url": path.name,
-                        "text": path.read_text(encoding="utf-8"),
-                    }
-                    for i, path in enumerate(ctx.sources, 1)
-                ]
-            }
+            sources = []
+            for i, path in enumerate(ctx.sources, 1):
+                text = path.read_text(encoding="utf-8")
+                # Saved web excerpts may carry their original link on a separate first line.
+                first = text.partition("\n")[0].strip()
+                url = first if re.fullmatch(r"https://[\w.-]+(?:/\S*)?", first) else path.name
+                sources.append(dict(id=f"S{i}", site="local", url=url, text=text))
+            report = {"sources": sources}
         else:
             params = ctx.ask(
                 "search",
@@ -69,7 +103,7 @@ class ResearchAgent:
                 f"Unknown source or missing fact for {key}",
             )
             source = available[key]
-            quote = item["quote"].strip()
+            quote = literal_quote(source["text"], item["quote"].strip())
             require(
                 quote and quote in source["text"] and len(quote.split()) <= 24,
                 "research",

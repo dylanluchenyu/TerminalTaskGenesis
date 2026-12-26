@@ -1,18 +1,36 @@
 """Three independent reviews of one executed candidate. The runner owns the tally."""
 
+import json
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
 
 from .. import runtime
-from ..core import FAIL, PASS, UNKNOWN, digest, nonempty, verdict
-from .evidence import experiment, supported_status
+from ..core import FAIL, PASS, UNKNOWN, artifact_attributes, digest, nonempty, verdict
+from .evidence import experiment, probe_fields, supported_status
 from .prompts import SOLUTION_JUDGE
 
 MAX_ROUNDS = 3
 REVIEW_ERRORS = (LookupError, ValueError, TypeError, RuntimeError, OSError, subprocess.TimeoutExpired)
 
 
+def validate_vote(key: str, vote: dict, *, confirmation=False) -> None:
+    """A conclusive claim or a reported witness must identify an executed experiment."""
+    flag = "in_scope" if confirmation else "counterexample"
+    if not isinstance(vote, dict) or vote.keys() - {"status", "reason", "experiment", flag}:
+        raise ValueError(f"Unexpected vote fields for {key}")
+    status, index = vote.get("status"), vote.get("experiment")
+    if status not in (PASS, FAIL, UNKNOWN) or not nonempty(vote.get("reason")):
+        raise ValueError(f"Invalid vote for {key}")
+    if type(vote.get(flag, None if confirmation else False)) is not bool or (
+        status == PASS and vote.get("counterexample")
+    ):
+        raise ValueError(f"Invalid {flag} for {key}")
+    if status != UNKNOWN or vote.get(flag) or index is not None:
+        if type(index) is not int or index < 1:
+            raise ValueError(f"Missing experiment for {key}")
+
+
 def ballot(ctx, judge_id, candidate, image, inputs):
+    """Replay once and collect one independent review, with at most MAX_ROUNDS probe requests."""
     model_names = getattr(ctx.model, "judge_models", (None,) * 3)
     experiments = []
     account = dict(judge_id=judge_id, model=model_names[judge_id - 1], experiments=experiments)
@@ -24,6 +42,7 @@ def ballot(ctx, judge_id, candidate, image, inputs):
             ctx, image, candidate.script, f"{label}/replay", capture=artifacts, outputs=ctx.artifacts
         )
         replay = dict(exit_code=result.code, output=result.output, outputs=digest(artifacts))
+        replay_attributes = artifact_attributes(artifacts)
         account.update(replay=replay, replay_dir=str(artifacts.relative_to(ctx.root)))
 
         for remaining in range(MAX_ROUNDS, -1, -1):
@@ -49,12 +68,13 @@ def ballot(ctx, judge_id, candidate, image, inputs):
                 not isinstance(requests, dict)
                 or not requests
                 or not requests.keys() <= ctx.requirements.keys()
+                or (not experiments and requests.keys() != ctx.requirements.keys())
             ):
-                raise ValueError("A run must name public requirement IDs")
+                raise ValueError("Use public IDs and include every requirement in the first run")
             for key, request in requests.items():
                 index = len(experiments) + 1
                 record = experiment(ctx, image, artifacts, label, index, key, request)
-                if replay["outputs"] != candidate.outputs:
+                if replay["outputs"] != candidate.outputs or replay_attributes != candidate.attributes:
                     # Different encodings can still satisfy the same public requirement.
                     original = experiment(
                         ctx, image, candidate.artifacts, f"{label}/original", index, key, request
@@ -71,14 +91,13 @@ def ballot(ctx, judge_id, candidate, image, inputs):
         labels, reasons, evidence, claims = {}, {}, {}, {}
         for key in ctx.rules:
             vote = rules[key]
+            validate_vote(key, vote)
             claim, reason = vote["status"], vote["reason"]
-            if claim not in (PASS, FAIL, UNKNOWN) or not nonempty(reason):
-                raise ValueError(f"Invalid vote for {key}")
             claims[key], reasons[key] = claim, reason
             labels[key] = UNKNOWN
             if vote.get("counterexample") is True and claim != PASS:
                 account.setdefault("counterexamples", []).append(key)
-            elif claim == UNKNOWN:
+            elif claim == UNKNOWN and vote.get("experiment") is None:
                 continue
             index = vote.get("experiment")
             if type(index) is not int or not 1 <= index <= len(experiments):
@@ -113,7 +132,9 @@ def confirm_counterexample(ctx, candidate, image, inputs, source, key):
     if supported_status(rule, record) != FAIL:
         return dict(check, error="The cited observation does not establish a violation")
 
-    request = dict(script=record["script"], reference=record.get("reference_script"))
+    request = dict(script=record["script"])
+    if "reference_script" in record:
+        request["reference"] = record["reference_script"]
     label = f"judge/{candidate.name}/{judge}/confirm"
     rerun = experiment(ctx, image, candidate.artifacts, label, 1, key, request)
     check["rerun"] = rerun
@@ -135,7 +156,10 @@ def confirm_counterexample(ctx, candidate, image, inputs, source, key):
         )
         if nonempty(answer.get("needs_planning")):
             return dict(check, needs_planning=answer["needs_planning"])
+        if not isinstance(answer.get("rules"), dict) or set(answer["rules"]) != {key}:
+            raise ValueError("Confirmation must address exactly the reported rule")
         finding = answer["rules"][key]
+        validate_vote(key, finding, confirmation=True)
         check["finding"] = finding
         if (
             finding["status"] == FAIL
@@ -185,11 +209,13 @@ def tally(ballots, rules, counterexamples=()):
 
 def artifact_inventory(candidate):
     """Send the hashes and at most 4 KiB of text from this submission."""
-    files = {path: {"sha256": checksum} for path, checksum in candidate.outputs.items()}
+    files = {path: attrs.copy() for path, attrs in candidate.attributes.items()}
     remaining = 4096
-    for path, item in files.items():
+    for path, checksum in candidate.outputs.items():
+        item = files[path]
+        item["sha256"] = checksum
         if not remaining:
-            break
+            continue
         with (candidate.artifacts / path).open("rb") as stream:
             data = stream.read(remaining + 1)
         if b"\0" not in data:
@@ -200,18 +226,29 @@ def artifact_inventory(candidate):
     return files
 
 
-def review(ctx, candidate, result, public, image):
-    # Never expose candidate names, lineage, intent, trusted labels or verdicts of other judges.
+def review_instruction(ctx) -> str:
+    """Append only the runner's per-ID command interface to a copy of the public text."""
+    fields = {key: probe_fields(rule) for key, rule in ctx.requirements.items()}
+    return ctx.instruction + "\n## Runner metadata (required run fields by ID)\n" + json.dumps(fields)
+
+
+def submit_review(pool, ctx, candidate, public, image):
+    """Submit three blind replays without waiting inside a worker."""
     inputs = dict(
         **public,
         script=candidate.script,
-        exit_code=result.code,
-        output=result.output,
+        exit_code=candidate.exit_code,
+        output=candidate.output,
         artifacts=artifact_inventory(candidate),
     )
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        futures = [pool.submit(ballot, ctx, i, candidate, image, inputs) for i in (1, 2, 3)]
-        ballots = [future.result() for future in futures]
+    inputs["instruction"] = review_instruction(ctx)
+    seats = [pool.submit(ballot, ctx, i, candidate, image, inputs) for i in (1, 2, 3)]
+    return inputs, seats
+
+
+def finish_review(ctx, candidate, image, inputs, seats):
+    """The coordinator gathers seats in order before checking counterexamples."""
+    ballots = [seat.result() for seat in seats]
     checks = []
     if not any("needs_planning" in b for b in ballots):
         for source in ballots:

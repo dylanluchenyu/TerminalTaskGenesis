@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from test_pipeline import Author, FixtureRuntime
+from test_pipeline import Author, FixtureRuntime, offline_requests
 
 from terminaltaskgenesis.agents.evaluation_refinement import summarize
 from terminaltaskgenesis.agents.planning import public_condition
@@ -66,6 +66,7 @@ class Bound(Author):
 
 class MeasurementTests(unittest.TestCase):
     def setUp(self):
+        offline_requests(self)
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.out = Path(tmp.name) / "run"
@@ -173,10 +174,15 @@ class MeasurementTests(unittest.TestCase):
             result = self.generate(Model("writer", "reader", "http://localhost:4040/v1", judge_models=judges))
         self.assertEqual(result["result"], "accepted", result)
         self.assertIsNone(next(roles, None))
-        first, second, third = judge_messages.values()
-        self.assertTrue(first)
-        self.assertEqual(first[::2], second[::2])
-        self.assertEqual(first[::2], third[::2])
+        # Different submissions may finish out of order. Compare every blind first request.
+        starts = []
+        for calls in judge_messages.values():
+            first = [m for m in calls if not json.loads(m[1]["content"])["experiments"]]
+            self.assertEqual(len(first), 10)
+            self.assertEqual(len(calls), 2 * len(first))
+            starts.append(first)
+        self.assertCountEqual(starts[0], starts[1])
+        self.assertCountEqual(starts[0], starts[2])
         self.assertEqual(len({m[0]["content"] for calls in judge_messages.values() for m in calls}), 1)
         folder = self.ctx.folder
 
@@ -242,6 +248,379 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(vote["status"], UNKNOWN)
         return vote["ballots"][0]["experiments"][0]
 
+    def probe_context(self, rule, files, submission):
+        from terminaltaskgenesis.core import Run, write_files
+
+        ctx = Run(self.out, "Review", None, FixtureRuntime())
+        ctx.folder.mkdir(parents=True)
+        ctx.image = str(ctx.folder / "environment")
+        write_files(Path(ctx.image) / "workspace", files)
+        ctx.plan = {"task_specification": {"requirements": {"item": rule}, "artifacts": list(submission)}}
+        write_files(ctx.folder / "artifacts", submission)
+        return ctx
+
+    def test_multifile_probe_and_counterexample_use_the_same_submitted_dependencies(self):
+        from terminaltaskgenesis.agents.evidence import experiment, supported_status
+        from terminaltaskgenesis.agents.voting import confirm_counterexample
+        from terminaltaskgenesis.core import Submission, digest
+
+        rule = {"artifact": "launch"}
+        files = {"in": "42\n", "tool": "echo starter"}
+        submitted = {"launch": "sh tool > result", "tool": "cat in 'my config'", "my config": "extra\n",
+                     "result": "stale\n"}
+        ctx = self.probe_context(rule, files, submitted)
+        artifacts = ctx.folder / "artifacts"
+        original = digest(artifacts)
+        request = dict(
+            script="""test -f "$1"
+clear_outputs result
+test ! -e result
+sh launch
+test "$(cat "$SUBMISSION/result")" = stale
+cat result""",
+            reference="""test ! -e launch && test ! -e "$SUBMISSION/tool" || exit 1
+test "$(sh tool)" = starter
+cat in""",
+        )
+        record = experiment(ctx, ctx.image, artifacts, "judge", 1, "item", request)
+        self.assertEqual(record["probe"], record["repeat"])
+        self.assertEqual(record["probe"]["output"], "42\nextra")
+        self.assertEqual(record["reference"]["output"], "42")
+        self.assertNotEqual(record["control"]["exit_code"], 0)
+        self.assertEqual(supported_status(rule, record), FAIL)
+        candidate = Submission("trial", ":", artifacts, {}, original, 0, "solution")
+        source = dict(judge_id=1, evidence={"item": 1}, experiments=[record])
+        ctx.model = lambda *_: {"rules": {"item": dict(status=FAIL, experiment=1, in_scope=True,
+                                                       reason="Additional record")}}
+        check = confirm_counterexample(ctx, candidate, ctx.image, {}, source, "item")
+        self.assertEqual(check["status"], FAIL)
+        self.assertEqual(check["rerun"], record)
+        self.assertEqual(digest(artifacts), original)
+        (artifacts / "tool").unlink()
+        missing = experiment(ctx, ctx.image, artifacts, "judge", 2, "item", request)
+        self.assertEqual(supported_status(rule, missing), UNKNOWN)
+        rule["artifact"] = "tool"
+        missing = experiment(ctx, ctx.image, artifacts, "judge", 3, "item", request)
+        self.assertEqual(supported_status(rule, missing), FAIL)
+
+    def test_submission_identity_includes_empty_directories_and_executable_mode(self):
+        from terminaltaskgenesis.agents.voting import artifact_inventory
+        from terminaltaskgenesis.core import Submission, digest
+
+        def capture():
+            return Submission("trial", ":", directory, {}, digest(directory), 0, "solution")
+
+        directory = self.out
+        directory.mkdir()
+        path = directory / "program"
+        path.write_bytes(b"\x00\xfe")
+        path.chmod(0o644)
+        original = capture()
+        path.chmod(0o755)
+        executable = capture()
+        self.assertEqual(original.outputs, executable.outputs)
+        self.assertFalse(original.same_outputs(executable))
+        self.assertFalse(original.unchanged())
+        (directory / "empty").mkdir()
+        with_empty = capture()
+        self.assertFalse(executable.same_outputs(with_empty))
+        inventory = artifact_inventory(with_empty)
+        self.assertEqual(inventory["empty"]["type"], "directory")
+        self.assertNotIn("preview", inventory["program"])
+        self.assertEqual(inventory["program"]["sha256"], original.outputs["program"])
+
+    def test_nested_paths_are_transferred_once_in_either_order(self):
+        from terminaltaskgenesis.core import Run
+
+        for paths in (["bundle", "bundle/out"], ["bundle/out", "bundle"]):
+            ctx = Run(self.out, "task", None, None)
+            outputs = dict.fromkeys(paths + ["bundle-2"], "artifact")
+            ctx.plan = {"task_specification": {"artifacts": outputs}}
+            self.assertEqual(ctx.artifacts, ["bundle", "bundle-2"])
+            self.assertIn("bundle/out", outputs)
+
+    def test_vote_fields_are_typed_and_scoped_to_each_review(self):
+        from terminaltaskgenesis.agents.voting import validate_vote
+
+        valid = dict(status=PASS, reason="measured exact result", experiment=1)
+        for vote in (dict(valid, counterexample=True), dict(valid, counterexample="false"),
+                     dict(valid, experiment=True), dict(valid, in_scope=True), dict(valid, experiment=None)):
+            with self.subTest(vote=vote), self.assertRaises(ValueError):
+                validate_vote("item", vote)
+        validate_vote("item", dict(status=UNKNOWN, reason="no valid measurement"))
+        validate_vote("item", dict(valid, status=FAIL, in_scope=True), confirmation=True)
+
+    def test_model_outputs_must_select_one_response_shape(self):
+        from terminaltaskgenesis.core import Run
+
+        for role, reply in [
+            ("refinement", {"checks": {}, "need_evidence": "item"}),
+            ("environment", {"unplanned": "X", "files": {}}),
+            ("solution_judge", {"run": {}, "rules": {}}),
+            ("solution", {"script": ":", "done": True, "needs_planning": "Which units?"}),
+            ("research", {"task_idea": "X", "missing": "Y"}),
+            ("search", {"query": "term", "sources": []}),
+            ("research", {"task_idea": "X", "materials": []}),
+            ("planning", {"refined_rubric": {}, "task_specification": {}}),
+            ("verifier", {"checks": {}, "solution": "not a verifier field"}),
+            ("refinement", {"checks": {}, "requirements": {}}),
+            ("verifier", {"checks": {}, "needs_planning": ""}),
+        ]:
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, role):
+                Run(self.out.parent, "test", lambda *_: reply, None).ask(role, "test")
+
+    def test_shell_contract_excludes_nul_without_rewriting_escapes(self):
+        from terminaltaskgenesis.core import shell_script
+
+        for bad in ("  ", None, 12, "echo \x00"):
+            self.assertFalse(shell_script(bad))
+        self.assertTrue(shell_script(r"printf '\0'"))
+
+    def test_review_declares_exact_commands_from_public_measurement_modes(self):
+        from terminaltaskgenesis.agents.voting import review_instruction
+        from terminaltaskgenesis.agents.prompts import PLAN, SOLUTION_JUDGE
+        from terminaltaskgenesis.core import Run
+
+        ctx = Run(self.out, "review", None, None)
+        ctx.instruction = "Write two exact lines with a final newline."
+        ctx.plan = {
+            "task_specification": {"requirements": {
+                "bytes": {"artifact": "report", "operator": "eq"},
+                "text": {"artifact": "note", "operator": "eq", "reference": "ok\n"},
+                "duration": {"artifact": "app", "operator": "le", "reference": 3},
+            }},
+            "refined_rubric": {"bytes": {"reference": "PRIVATE"}},
+        }
+        sent = review_instruction(ctx)
+        self.assertTrue(sent.startswith(ctx.instruction + "\n"))
+        self.assertNotIn("PRIVATE", sent)
+        fields = json.loads(sent.splitlines()[-1])
+        self.assertEqual(fields, {"bytes": ["script", "reference"], "text": ["script"], "duration": ["script"]})
+        self.assertEqual(ctx.instruction, "Write two exact lines with a final newline.")
+        self.assertIn("required run fields", SOLUTION_JUDGE)
+        self.assertNotIn("Omit reference for a published constant", SOLUTION_JUDGE)
+        self.assertIn("exact final newlines", PLAN)
+
+    def test_probes_require_a_command_pair_only_for_derived_targets(self):
+        from terminaltaskgenesis.agents.evidence import experiment
+
+        ctx = self.probe_context({"artifact": "data"}, {}, {"data": "a"})
+        with patch("terminaltaskgenesis.runtime.execute") as execute:
+            with self.assertRaisesRegex(ValueError, "reference"):
+                experiment(ctx, ctx.image, ctx.folder / "artifacts", "probe", 1, "item", {"script": 'cat "$1"'})
+            execute.assert_not_called()
+
+    def test_probe_rejects_bad_commands_before_execution(self):
+        from terminaltaskgenesis.agents.evidence import experiment
+
+        ctx = self.probe_context({"artifact": "data"}, {}, {"data": "a"})
+        with patch("terminaltaskgenesis.runtime.execute") as execute:
+            for request in ({"script": "cat", "reference": "echo \0"},
+                            {"script": "echo \0", "reference": "cat"},
+                            {"script": "cat", "reference": "cat", "expected": "a"}):
+                with self.subTest(request=request), self.assertRaises(ValueError):
+                    experiment(ctx, ctx.image, ctx.folder / "artifacts", "probe", 1, "item", request)
+            execute.assert_not_called()
+
+    def test_probe_error_before_stdout_marker_remains_a_failed_measurement(self):
+        from terminaltaskgenesis.agents.evidence import experiment, supported_status
+        from terminaltaskgenesis.runtime import Result
+
+        rule = {"artifact": "data", "reference": "test"}
+        ctx = self.probe_context(rule, {}, {"data": "a"})
+        with patch("terminaltaskgenesis.runtime.execute", return_value=Result(2, "syntax error\nTTG_VALUE\n")):
+            record = experiment(ctx, ctx.image, ctx.folder / "artifacts", "probe", 1, "item",
+                                {"script": 'cat "$1"'})
+        self.assertEqual(supported_status(rule, record), UNKNOWN)
+        self.assertIn("failed command", record["error"])
+        self.assertIn("syntax error", record["probe"]["output"])
+
+    def test_diagnostic_before_measurement_is_not_a_workspace_failure(self):
+        from terminaltaskgenesis.agents.evidence import experiment, supported_status
+        from terminaltaskgenesis.runtime import Result
+
+        rule = {"artifact": "data", "reference": "test"}
+        ctx = self.probe_context(rule, {}, {"data": "a"})
+        for output in ("diagnostic\nTTG_VALUE\ntest", "truncated data"):
+            with patch("terminaltaskgenesis.runtime.execute", return_value=Result(0, output)):
+                record = experiment(ctx, ctx.image, ctx.folder / "artifacts", "probe", 1, "item",
+                                    {"script": 'cat "$1"'})
+            self.assertEqual(supported_status(rule, record), UNKNOWN)
+            self.assertEqual(record["probe"]["output"], output)
+            self.assertEqual("Workspace preparation" in record["error"], "TTG_VALUE" not in output)
+
+    def test_public_measurement_and_prompt_contracts(self):
+        from terminaltaskgenesis.agents import prompts
+
+        self.assertIn('"reproduction_steps":', prompts.PLAN)
+        self.assertIn("regressions", prompts.WRITE)
+        self.assertIn("corrected experiment ID", prompts.SOLUTION_JUDGE)
+        self.assertIn("required count is zero", prompts.SOLUTION_JUDGE)
+        self.assertIn("remaining=1", prompts.SOLVE)
+        self.assertIn("Omit unchanged IDs", prompts.repair(True, True))
+
+    def test_setup_failure_cannot_support_a_violation(self):
+        from terminaltaskgenesis.agents.evidence import experiment, supported_status
+
+        rule = {"artifact": "answer", "reference": "expected"}
+        ctx = self.probe_context(rule, {}, {"answer": "different"})
+        with patch("terminaltaskgenesis.runtime.stage_submission", return_value="exit 2\n"):
+            record = experiment(ctx, ctx.image, ctx.folder / "artifacts", "probe", 1, "item",
+                                {"script": 'cat "$1"'})
+        self.assertEqual(supported_status(rule, record), UNKNOWN)
+        self.assertIn("preparation", record["error"])
+
+    def test_duplicate_key_does_not_fail_a_separate_locale_requirement(self):
+        from terminaltaskgenesis.agents.evidence import experiment, supported_status
+
+        ctx = self.probe_context({}, {"input": "NULL Hello\nfr-FR Bonjour\n"},
+                                 {"rows": "NULL Hello\nNULL Hello\nfr-FR Bonjour\n"})
+        rules = ctx.requirements
+        rules.clear()
+        labels = {}
+        for key, locale in (("R1", "NULL"), ("R2", "fr-FR")):
+            rules[key] = {"artifact": "rows"}
+            select = f"grep '^{locale} '"
+            request = dict(script=select + ' "$1"', reference=select + " input")
+            record = experiment(ctx, ctx.image, ctx.folder / "artifacts", "judge", 1, key, request)
+            labels[key] = supported_status(rules[key], record)
+        self.assertEqual(labels, {"R1": FAIL, "R2": PASS})
+        self.assertEqual(verdict(labels), FAIL)
+
+    def test_literal_newlines_and_guarded_constants(self):
+        from terminaltaskgenesis.agents.evidence import experiment, supported_status
+
+        rule = {"artifact": "answer"}
+        ctx = self.probe_context(rule, {}, {"answer": ""})
+        for target, value, script, expected in [
+            ("hello\n", "hello\n", 'cat "$1"', PASS),
+            ("hello", "hello\n\n", 'cat "$1"', FAIL),
+            ("PASS", "FAIL", 'test -s "$1" && printf PASS', UNKNOWN),
+        ]:
+            with self.subTest(target=target, value=value):
+                rule["reference"] = target
+                artifacts = ctx.folder / "artifacts"
+                (artifacts / "answer").write_text(value)
+                reading = experiment(ctx, ctx.image, artifacts, "measure", 1, "item", {"script": script})
+                self.assertEqual(supported_status(rule, reading), expected)
+
+    def test_delivery_checks_precede_reruns_and_distinguish_invalid_submissions(self):
+        from terminaltaskgenesis.agents.prompts import PLAN, SOLUTION_JUDGE, WRITE, repair
+
+        self.assertIn("at handoff", PLAN)
+        for prompt in (WRITE, repair(True, True), SOLUTION_JUDGE):
+            self.assertIn("before running any submitted command", prompt)
+            self.assertIn("only after regeneration", prompt)
+        for prompt in (WRITE, repair(True, True)):
+            self.assertIn("missing internal metadata", prompt)
+            self.assertIn("including tool exit codes greater than 1", prompt)
+
+    def test_instruction_limits_every_grading_prompt_even_without_sample_errors(self):
+        from terminaltaskgenesis.agents.prompts import PLAN, WRITE, repair
+
+        variants = [repair(fp, fn) for fp in (False, True) for fn in (False, True)]
+        for prompt in (PLAN, WRITE, *variants):
+            self.assertIn("explicitly required by or logically implied by the task instruction", prompt)
+            self.assertIn("semantically equivalent solutions", prompt)
+            self.assertIn("exact formats and performance limits", prompt)
+            self.assertIn("evidence, never extra solver obligations", prompt)
+            self.assertIn("vary one detail while keeping the required property true", prompt)
+        self.assertIn("Before writing checks", WRITE)
+        self.assertIn("the instruction overrides the rubric", WRITE)
+        for prompt in variants:
+            self.assertIn("even if all labels and grades agree", prompt)
+            self.assertIn("could reject a compliant alternative", prompt)
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        for prompt in (WRITE, repair(True, True)):
+            self.assertIn(prompt, readme)
+
+    def test_independent_checks_override_overlapping_private_methods(self):
+        from terminaltaskgenesis.agents.prompts import WRITE, repair
+
+        for prompt in (WRITE, repair(True, True)):
+            self.assertIn("omit assertions belonging only to another ID", prompt)
+
+    def test_checker_paths_and_final_shell_condition(self):
+        import subprocess
+        from terminaltaskgenesis.agents.prompts import WRITE, repair
+
+        for prompt in (WRITE, repair(True, True)):
+            self.assertIn("actual destination", prompt)
+            self.assertIn('test "$bad" -eq 0', prompt)
+        for bad in (0, 1):
+            result = subprocess.run(["sh", "-c", f'bad={bad}\ntest "$bad" -eq 0'])
+            self.assertEqual(result.returncode, bad)
+
+    def test_shell_checker_exit_codes_survive_expected_nonzero_results(self):
+        import subprocess
+        from terminaltaskgenesis.agents.prompts import WRITE, repair
+
+        for prompt in (WRITE, repair(True, True)):
+            self.assertIn("command || rc=$?", prompt)
+        for code in (0, 1, 2):
+            script = f'rc=0\n(exit {code}) || rc=$?\nexit "$rc"'
+            self.assertEqual(subprocess.run(["sh", "-ec", script]).returncode, code)
+
+    def test_refinement_requires_reason_even_for_script_only_edits(self):
+        from terminaltaskgenesis.agents.evaluation_refinement import record_revision
+        from terminaltaskgenesis.agents.prompts import repair
+        from terminaltaskgenesis.core import Problem, Run, Suite
+
+        ctx = Run(self.out, "review", None, None)
+        ctx.plan = self.author("planning", "", {})
+        ctx.initial = Suite({"checks": {"delay": "exit 0"}}, "test", self.out)
+        with self.assertRaisesRegex(Problem, "delay"):
+            record_revision(ctx, {"checks": {"delay": "exit 0\n"}}, {"rule_errors": {}})
+        self.assertIn("byte-for-byte", repair(False, True))
+
+    def test_judge_must_check_reference_against_the_public_condition(self):
+        from terminaltaskgenesis.agents.prompts import SOLUTION_JUDGE
+
+        self.assertIn("derive the required value before simulating", SOLUTION_JUDGE)
+        self.assertIn("both outputs can share the same violation", SOLUTION_JUDGE)
+
+    def test_reviewers_distinguish_workspace_from_delivery(self):
+        from terminaltaskgenesis.agents.prompts import REVIEW, SOLUTION_JUDGE
+
+        for prompt in (SOLUTION_JUDGE, REVIEW):
+            self.assertIn("$SUBMISSION contains only declared deliverables", prompt)
+            self.assertIn("Starting materials are available in /app", prompt)
+            self.assertIn("the exact paths in files", prompt)
+        self.assertIn("A reference cannot read new deliverables", SOLUTION_JUDGE)
+
+    def test_public_contract_and_verifier_workspace_agree_across_roles(self):
+        from terminaltaskgenesis.agents.prompts import PLAN, SOLUTION_JUDGE, WRITE, repair
+
+        for prompt in (WRITE, repair(True, False), repair(False, True), repair(True, True)):
+            self.assertIn("fresh /app with public inputs", prompt)
+            self.assertNotIn("Starting inputs are absent", prompt)
+        self.assertIn("only in the instruction prose", PLAN)
+        self.assertIn("experiments is empty", SOLUTION_JUDGE)
+        self.assertNotIn("Treat these labels as fixed", repair(True, True))
+
+    def test_explicit_literal_text_still_requires_an_observation(self):
+        from terminaltaskgenesis.agents.evidence import experiment, supported_status
+
+        rule = {"artifact": "answer"}
+        ctx = self.probe_context(rule, {}, {"answer": ""})
+        artifacts = ctx.folder / "artifacts"
+
+        def measure(value, script='cat "$1"'):
+            (artifacts / "answer").write_text(value)
+            result = experiment(ctx, ctx.image, artifacts, "probe", 1, "item", {"script": script})
+            return supported_status(rule, result)
+
+        for target in ("PASS", "FAIL", "TRUE", "FALSE", "UNKNOWN"):
+            rule["reference"] = target
+            self.assertEqual(measure(target), PASS)
+            self.assertEqual(measure("TRUE" if target != "TRUE" else "FALSE"), FAIL)
+            self.assertEqual(measure(target.lower()), FAIL)
+            self.assertEqual(measure("unrelated", "echo " + target), UNKNOWN)
+        self.assertEqual(measure("   "), UNKNOWN)
+        self.assertEqual(measure("UNKNOWN", 'cat "$1"; exit 1'), UNKNOWN)
+        rule["reference"] = "ordinary"
+        self.assertEqual(measure("PASS"), UNKNOWN)
+
     def test_boolean_agreement_without_measurement_cannot_authorize_acceptance(self):
         self.author.probes = self.author.initial = {"delay": "echo PASS"}
         result = self.generate()
@@ -286,6 +665,34 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(unavailable["status"], UNKNOWN)
         self.assertEqual(unavailable["error"], "replay unavailable")
         self.assertEqual(candidate.status, UNKNOWN)
+
+    def test_repeated_measurements_respect_the_public_bound(self):
+        from terminaltaskgenesis.agents.evidence import consistent_readings
+
+        rule = dict(operator="le", reference=10, tolerance=0.25)
+        self.assertTrue(consistent_readings(rule, "10.25", "10.24"))
+        self.assertTrue(consistent_readings(rule, "10.26", "11"))
+        for other in ("10.26", "NaN", "bad", None):
+            self.assertFalse(consistent_readings(rule, "10.25", other))
+        self.assertFalse(consistent_readings(dict(operator="eq", reference=10), "1", "2"))
+        self.assertFalse(consistent_readings(dict(operator="eq"), "A", "B"))
+
+    def test_rebuilt_output_still_requires_independent_confirmation(self):
+        class Rebuilt(FixtureRuntime):
+            def __init__(self, value):
+                self.value = value
+
+            def execute(self, image, script, **kwargs):
+                capture = kwargs.get("capture")
+                if capture and capture.parent.name == "reference":
+                    script = f"echo {self.value} > delay.txt"
+                return super().execute(image, script, **kwargs)
+
+        self.assertEqual(self.generate(runtime=Rebuilt("10.00"))["result"], "accepted")
+        self.assertTrue(any(e["action"] == "replay_difference" for e in self.ctx.history))
+        self.out = self.out.parent / "changed"
+        self.assertEqual(self.generate(runtime=Rebuilt("14"))["result"], "archived")
+        self.assertFalse((self.out / "accepted").exists())
 
     def test_conflicting_measurements_are_unknown(self):
         class Conflict(FixtureRuntime):
@@ -345,7 +752,20 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(ballot["experiments"][0]["probe"]["output"], "missing-tool")
             self.assertEqual(ballot["experiments"][1]["probe"]["output"], "10")
 
+    def test_clean_grades_use_the_initial_review_without_an_extra_model_call(self):
+        from terminaltaskgenesis.agents.prompts import WRITE
+
+        self.author.initial = self.author.checks
+        result = self.generate()
+        self.assertEqual(result["result"], "accepted", result)
+        before = json.loads((self.ctx.folder / "before.json").read_text())
+        self.assertFalse(before["discrepancies"] or before["contract_gaps"])
+        grading = [(role, p) for role, p in self.author.prompts if role in ("verifier", "refinement")]
+        self.assertEqual(grading, [("verifier", WRITE)])
+
     def test_private_threshold_cannot_influence_votes_even_when_all_grades_agree(self):
+        from terminaltaskgenesis.agents.prompts import repair
+
         self.author.initial = self.author.checks
 
         def answer(role, prompt, inputs):
@@ -367,6 +787,7 @@ class MeasurementTests(unittest.TestCase):
         before = json.loads((folder / "before.json").read_text())
         self.assertFalse(before["discrepancies"])
         self.assertEqual(before["contract_gaps"]["changed_terms"]["delay"], ["criterion", "reference"])
+        self.assertEqual([p for role, p in self.author.prompts if role == "refinement"], [repair(False, False)])
         self.assertEqual(self.ctx.draft["delay"]["reference"], 9.75)
         self.assertEqual(self.ctx.requirements["delay"]["reference"], 10)
         change = json.loads((folder / "revision.json").read_text())
