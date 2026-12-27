@@ -5,22 +5,85 @@ import os
 import shutil
 import subprocess
 import unittest
+from decimal import Decimal, InvalidOperation
+from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from terminaltaskgenesis.core import FAIL, PASS, STAGES, digest
+from terminaltaskgenesis.agents.env_agent import dockerfile, generation_scope
+from terminaltaskgenesis.harness.core import FAIL, PASS, STAGES, UNKNOWN, digest
 from terminaltaskgenesis.pipeline import Pipeline
-from terminaltaskgenesis.runtime import Result
+from terminaltaskgenesis.protocols.return_format import examples, return_format
+from terminaltaskgenesis.harness.runtime import Result, stage_submission
+from terminaltaskgenesis.protocols.schemas import response_schema
+from terminaltaskgenesis.protocols.wire import encode
+
+
+def expected_prompt(role, base, inputs):
+    return base + "\n\n" + return_format(response_schema(role, inputs))
 
 
 def offline_requests(test):
-    """Run local fixtures without the real provider's launch delay."""
+    """Run local fixtures without provider delays or a semantic model."""
     from unittest.mock import patch
-    from terminaltaskgenesis.model import MODEL_REQUESTS
+    from terminaltaskgenesis.llm.model import MODEL_REQUESTS
 
     interval = patch.object(MODEL_REQUESTS, "min_launch_interval_s", 0)
     interval.start()
     test.addCleanup(interval.stop)
+    # Only these offline fixtures contain literal shell commands. Production criteria
+    # are RewardKit programs and never enter this local executor.
+    def fixture_source(checks, helpers, limits, task):
+        test.assertEqual(checks.keys(), task['success_criteria'].keys())
+        scripts = {}
+        for key, check in checks.items():
+            test.assertEqual(set(check), {"type", "source"})
+            test.assertEqual(check["type"], "custom")
+            scripts[key] = check["source"]
+        return json.dumps({"checks": scripts, "artifacts": json.loads(helpers)})
+
+    source = patch("terminaltaskgenesis.agents.initial_verifier.criteria_source", new=fixture_source)
+    source.start()
+    test.addCleanup(source.stop)
+    cosine = patch(
+        "terminaltaskgenesis.agents.res_agent.dedup_ideas.cosine_similarity",
+        side_effect=lambda directory, texts: [[0.] * len(texts) for _ in texts],
+    )
+    test.addCleanup(cosine.stop)
+    return cosine.start()
+
+
+def fixture_suite(checks, fixtures, artifacts):
+    # Preserve the declared paths even when a submission is missing an in-place edit.
+    typed = {key: dict(type="custom", source=script) for key, script in checks.items()}
+    return dict(checks=typed, fixtures=fixtures, helpers=json.dumps(list(artifacts)))
+
+
+def disputes(keys):
+    """One public observation per criterion, for response-schema round trips."""
+    return [dict(solution_id="solution-001", criterion_id=key, expected=FAIL, actual=PASS,
+                 error_type="false_positive", evidence_ids=[f"solution-001/{key}/probe-1"])
+            for key in keys]
+
+
+def verifier_repair(checks, errors):
+    """The fixture reproduces the original observations and repairs just the checks."""
+    decisions = [
+        dict(solution_id=e["solution_id"], criterion_id=e["criterion_id"],
+             outcome={"false_positive": "reproduced", "false_negative": "not_reproduced"}.get(
+                 e["error_type"], "repair"),
+             reason=f"Compare the observed {e['criterion_id']} with the public requirement",
+             evidence_ids=e["evidence_ids"])
+        for e in errors
+    ]
+    return dict(verifier_patch=dict(checks=checks), label_updates=[], decisions=decisions)
+
+
+def retry_review(target, evidence_ids, *, category="task_contradiction", cause="Conflicting requirements"):
+    return dict(decision="RETRY", finding=dict(
+        target=target, category=category, root_cause=cause, evidence_ids=evidence_ids,
+        feedback=dict(issue=cause, correction="Resolve the conflict in the affected task definition."),
+    ))
 
 
 class FixtureRuntime:
@@ -30,29 +93,63 @@ class FixtureRuntime:
         log.write_text("fixture build")
         return str(folder)
 
-    def execute(self, image, script, *, capture=None, outputs=(), submission=None, experiment=None):
+    def compare_value(self, value, bounds):
+        low, high = bounds
+        try:
+            number = Decimal(value)
+        except InvalidOperation:
+            return 2
+        if not number.is_finite():
+            return 2
+        return int((low is not None and number < Decimal(low)) or (high is not None and number > Decimal(high)))
+
+    def grade_fixture(self, image, script, submission):
+        limits = json.loads((image / "limits.json").read_text())
+        if script.startswith("sh /tests/test.sh --boundary "):
+            _, _, _, key, value = script.split()
+            return Result(self.compare_value(value, limits[key]), "")
+        assert script == "sh /tests/test.sh"
+        suite = json.loads((image / "criteria/checks.py").read_text())
+        stage = stage_submission(suite["artifacts"])
+        results = []
+        for key, check in suite["checks"].items():
+            with TemporaryDirectory() as tmp:
+                app = shutil.copytree(image / "inputs", Path(tmp) / "app")
+                tests = shutil.copytree(image, Path(tmp) / "tests")
+                proc = subprocess.run(
+                    ["/bin/sh", "-ec", stage + 'unset SUBMISSION; exec /bin/sh -c "$1"', "check", check],
+                    cwd=app,
+                    env=dict(APP_DIR=str(app), SUBMISSION=str(submission), TESTS_DIR=str(tests), PATH=os.defpath),
+                    text=True, capture_output=True, timeout=3,
+                )
+            rc = proc.returncode
+            if rc == 0 and key in limits:
+                rc = self.compare_value(proc.stdout.strip(), limits[key])
+            if rc not in (0, 1):
+                return Result(2, proc.stderr, report={"failed_rule": key})
+            results.append(dict(name=key, raw=rc == 0, value=float(rc == 0)))
+        score = float(all(row["raw"] for row in results))
+        return Result(0, "", report={"reward": {"score": score, "criteria": results}})
+
+    def execute(self, image, script, *, capture=None, outputs=(), submission=None, experiment=None, grading=False):
         image = Path(image)
+        if submission is not None:
+            return self.grade_fixture(image, script, submission)
         with TemporaryDirectory() as tmp:
             app = Path(tmp) / "app"
             logs = Path(tmp) / "logs"
-            if submission is None:
-                shutil.copytree(image / "workspace", app)
-                assert not (app / "tests").exists()
-                assert not (app / "solution").exists()
-            else:
-                shutil.copytree(submission, app)
-                assert script == "sh /tests/test.sh" or script.startswith("sh /tests/comparisons/")
-                script = script.replace("/tests/", '"$TESTS_DIR"/')
+            shutil.copytree(image / "workspace", app)
+            assert not (app / "tests").exists()
+            assert not (app / "solution").exists()
             env = {
                 "APP_DIR": str(app),
                 "VERIFIER_LOG_DIR": str(logs),
                 "PATH": os.defpath,
             }
-            if submission is not None:
-                env.update(TESTS_DIR=str(image))
             if experiment is not None:
-                assert submission is None
                 env["SUBMISSION"] = str(shutil.copytree(experiment, Path(tmp) / "submission"))
+                if outputs:
+                    script = stage_submission(outputs) + script
             proc = subprocess.run(
                 ["/bin/sh", "-ec", script], cwd=app, env=env, timeout=3, text=True, capture_output=True
             )
@@ -60,15 +157,23 @@ class FixtureRuntime:
                 capture.mkdir(parents=True)
                 for name in outputs:
                     source = app / name
+                    if not source.exists():
+                        continue
                     dest = capture / name
                     dest.parent.mkdir(exist_ok=True, parents=True)
                     if source.is_dir():
                         shutil.copytree(source, dest)
-                    elif source.exists():
+                    else:
                         shutil.copyfile(source, dest)
-            if script == 'sh "$TESTS_DIR"/test.sh' and proc.returncode == 0:
-                assert (logs / "reward.txt").read_text().strip() in ("0", "1")
             return Result(proc.returncode, proc.stdout + proc.stderr)
+
+
+def file_spec(description):
+    return {"type": "file", "description": description}
+
+
+def directory_spec(description):
+    return {"type": "directory", "description": description}
 
 
 class Author:
@@ -76,15 +181,15 @@ class Author:
         self.calls = []
         self.prompts = []
         self.instruction = "Read in/queue and write a daily queue report. Each input line is a record."
+        self.initial_state = {"in/queue": file_spec("The daily queue.")}
+        self.runtime_outputs = {}
         self.files = {"in/queue": "red\nblue\nred\n"}
-        self.artifacts = {"out/colors": "Sorted unique colors", "out/count": "Total records"}
+        self.artifacts = {
+            "out/colors": file_spec("Sorted unique colors"), "out/count": file_spec("Total records")
+        }
         self.rules = {
             "colors": "Sorted unique colors, ignoring empty lines",
             "count": "Decimal line count with optional surrounding whitespace",
-        }
-        self.edges = {
-            "colors": "An empty line versus a line of spaces",
-            "count": "Whitespace versus off-by-one",
         }
         self.solve = "mkdir out\nsort -u in/queue > out/colors\nwc -l < in/queue > out/count"
         self.other = "mkdir out\nsort in/queue | uniq > out/colors\nawk 'END{print NR}' in/queue > out/count"
@@ -106,6 +211,8 @@ class Author:
         self.initial = self.checks
         self.failures = {}
         self.revisions = 0
+        self.trials = count()
+        self.edits = {}
 
     def __call__(self, role, prompt, inputs):
         self.calls.append((role, inputs))
@@ -113,67 +220,63 @@ class Author:
         if self.failures.get(role):
             self.failures[role] -= 1
             raise ValueError("injected failure")
+        if role == "material_score":
+            return {"scores": {source["id"]: 9 for source in inputs["sources"]}}
+        if role == "search":
+            return {"stop": "sufficient"}
         if role == "research":
-            return {
-                "task_idea": "Queue report",
-                "initial_rubric": {"R1": {"criterion": "Report the queue accurately", "sources": ["S1"]}},
-                "questions": [],
-                "materials": [
-                    {"id": "S1", "quote": "daily queue", "fact": "Operator needs a daily queue review"}
-                ],
+            facts = {
+                "daily queue": "An operator needs a daily queue review.",
+                "missing queue counts": "Queue counts are missing.",
             }
+            scenarios = [
+                ("The daily report is incomplete.", "Summarize queue records.", "Sorted colors and a total count."),
+                ("A queue contains repeats.", "Remove duplicate rows.", "A queue in first-seen order."),
+                ("Some records are malformed.", "Quarantine invalid rows.", "A log of rejected records."),
+            ]
+            return {"ideas": [
+                dict(
+                    problem=problem,
+                    initial_state="A text file holds one queue record per line.",
+                    operation=operation,
+                    outcome=outcome,
+                    materials=[
+                        dict(id=source["id"], quote=quote, fact=fact)
+                        for source in inputs["sources"]
+                        for quote, fact in facts.items() if quote in source["text"]
+                    ],
+                )
+                for problem, operation, outcome in scenarios[:inputs["ideas_n"]]
+            ]}
         if role == "planning":
             return dict(
-                task_specification=dict(
-                    instruction=self.instruction,
-                    artifacts=self.artifacts,
-                    requirements={
+                task_instruction=dict(
+                    objective=self.instruction,
+                    initial_state=self.initial_state,
+                    deliverables=self.artifacts,
+                    runtime_outputs=self.runtime_outputs,
+                    success_criteria={
                         key: dict(text=self.rules[key], artifact=path, operator="eq")
                         for key, path in zip(self.rules, self.artifacts)
                     },
                 ),
-                environment_plan=dict(
-                    files=dict.fromkeys(self.files, "Required starting file"),
-                    dependencies=["POSIX sh and core utilities"],
-                    smoke="check initial state",
-                ),
-                refined_rubric={
-                    k: {
-                        "from": ["R1"],
-                        "artifact": list(self.artifacts)[list(self.rules).index(k)],
-                        "observable": text,
-                        "operator": "eq",
-                        "violation": self.edges[k],
-                        "criterion": text,
-                        "check": f"Private method for {k}",
-                    }
-                    for k, text in self.rules.items()
-                },
             )
         if role == "environment":
             return dict(base_image="debian:bookworm-slim", install="", files=self.files, smoke=self.smoke)
         if role == "refinement":
             self.revisions += 1
-            return dict(
-                checks=self.checks,
-                fixtures=self.fixture,
-                reasons={k: f"Measure {v}" for k, v in self.rules.items()},
-                rubric_updates={
-                    k: dict(
-                        check=f"Verify {v} against the original input",
-                        observable=v,
-                        violation=self.edges[k],
-                    )
-                    for k, v in self.rules.items()
-                },
-            )
+            targets = {e["criterion_id"] for e in inputs["errors"]}
+            checks = {k: dict(type="custom", source=v) for k, v in self.checks.items() if k in targets}
+            return verifier_repair(checks, inputs["errors"])
         if role == "verifier":
-            return dict(checks=self.initial, fixtures=self.fixture)
+            return fixture_suite(self.initial, self.fixture, self.artifacts)
         if role == "solution":
-            if inputs["trial"] == 1 and not inputs["observations"]:
-                return {"script": "ls -R", "done": False}
-            script = [self.solve, self.other, self.wrong, "exit 1"][(inputs["trial"] - 1) % 4]
-            return {"script": script, "done": True}
+            if inputs["observations"]:
+                first = inputs["observations"][0]["script"]
+                script = self.solve if first == "ls -R" else first
+            else:
+                script = ["ls -R", self.other, self.wrong, "exit 1"][next(self.trials) % 4]
+            return {"script": script, "done": script != "ls -R"}
         if role == "solution_judge":
             if not inputs["experiments"]:
                 commands = {}
@@ -182,31 +285,44 @@ class Author:
                     if key in self.references:
                         commands[key]["reference"] = self.references[key]
                 return {"run": commands}
-            votes = {}
+            results = {}
             for reading in inputs["experiments"]:
                 key = reading["rule"]
-                value = reading.get("probe", {}).get("output")
-                if reading.get("error"):
-                    status = "UNKNOWN"
-                elif not reading["present"]:
+                value = reading["probe"]["output"]
+                if not reading["present"]:
                     status = FAIL
+                elif reading["probe"]["exit_code"]:
+                    status = "UNKNOWN"
                 elif key == "delay":
                     status = PASS if float(value) <= 10.25 else FAIL
                 else:
                     status = PASS if value == reading["reference"]["output"] else FAIL
-                votes[key] = dict(
-                    status=status, reason=f"Observed {value!r} for {key}", experiment=reading["id"]
+                results[key] = dict(
+                    criterion_id=key, status=status, reason=f"Observed {value!r} for {key}",
+                    evidence_ids=[reading["id"]],
                 )
-            return {"rules": votes}
-        if role == "cases":
-            cases = self.cases(inputs["split"], inputs["round"])
-            return {"cases": {k: cases[k] for k in inputs["targets"]}}
+            return {"results": list(results.values())}
+        if role == "mutation":
+            key = inputs["target_criterion_id"]
+            index = self.edits.setdefault(key, count())
+            mutations = [self.cases(next(index))[key] for _ in range(inputs["count"])]
+            return dict(target_criterion_id=key, mutations=mutations)
         if role == "judge":
-            return {"issues": []}
+            acceptance = inputs["acceptance"]
+            if acceptance["passed"]:
+                return dict(decision="PASS", finding=None)
+            failure = acceptance["failure"]
+            target = failure.get("target", acceptance["stage"])
+            return retry_review(target, [failure["seq"]], category={
+                "environment": "environment_violation",
+                "verifier": "invalid_evaluation",
+                "solutions": "execution_integrity",
+                "refinement": "invalid_refinement",
+            }.get(target, "task_contradiction"), cause=failure["reason"])
         raise AssertionError(role)
 
-    def cases(self, split, index):
-        n = index + (2 if split == "held" else 1)
+    def cases(self, index):
+        n = 2 * index + 1
         return {
             "colors": dict(edit=f"echo noise{n} >>out/colors", description="Invent a record"),
             "count": dict(edit=f"echo {n + 5} >out/count", description="Double count records"),
@@ -219,13 +335,15 @@ class ShellFix(Author):
     def __init__(self):
         super().__init__()
         self.files = {"scripts/title.sh": 'echo "$1"\n', "samples/label": "sample\n"}
+        self.initial_state = {
+            "scripts/title.sh": file_spec("The broken command."), "samples/label": file_spec("Sample label.")
+        }
         self.instruction = (
             "Fix scripts/title.sh so that sh scripts/title.sh NAME uppercases the "
             "daily queue label NAME. NAME consists of ASCII letters."
         )
-        self.artifacts = {"scripts/title.sh": "Correct the normalizer"}
+        self.artifacts = {"scripts/title.sh": file_spec("Correct the normalizer")}
         self.rules = {"upper": "Uppercase the first argument"}
-        self.edges = {"upper": "Single-letter names must work too"}
         self.solve = "echo 'echo \"$1\" | tr a-z A-Z' > scripts/title.sh"
         self.other = """cat > scripts/title.sh <<'SH'
 printf '%s\\n' "$1" | awk '{print toupper($0)}'
@@ -239,8 +357,8 @@ SH"""
         self.references = {"upper": "printf 'purple\\nb\\n' | tr a-z A-Z"}
         self.fixture = {}
 
-    def cases(self, split, index):
-        extra = "x" if split == "dev" else "y"
+    def cases(self, index):
+        extra = f"x{index}"
         return {"upper": dict(edit=f"echo 'echo {extra}' >>scripts/title.sh", description="Spurious line")}
 
 
@@ -255,44 +373,85 @@ class PipelineTests(unittest.TestCase):
         self.out = self.base / "run"
         self.author = Author()
 
-    def generate(self, retries=0, until=None):
+    def generate(self, retries=0, until=None, **options):
         self.pipeline = Pipeline(
             self.out, "Operations", self.author, sources=[self.doc], runtime=FixtureRuntime()
         )
-        result = self.pipeline.run(retries, until)
+        result = self.pipeline.run(retries, until, **options)
         self.events = [json.loads(s) for s in (self.out / "trajectory.jsonl").read_text().splitlines()]
         return result
 
+    def test_start_from_verified_research_passes_only_public_task_and_workspace(self):
+        self.assertEqual(self.generate(until="research")["result"], "draft")
+        source = self.pipeline.ctx.folder / "proposal.json"
+        original = json.loads(source.read_text())
+        self.author.calls.clear()
+        replay = Pipeline(self.base / "replay", "Operations", self.author, runtime=FixtureRuntime())
+        result = replay.run(0, "verifier", proposal=source)
+        self.assertEqual(result["result"], "draft", result)
+        planning, env, verifier = self.author.calls
+        self.assertEqual([r for r, _ in self.author.calls], ["planning", "environment", "verifier"])
+        self.assertEqual(planning[1]["research"], original)
+        self.assertEqual(env[1], dict(instruction=replay.ctx.plan["task_instruction"],
+                                      scope=generation_scope(replay.ctx.plan["task_instruction"]), feedback=None, previous=None))
+        self.assertEqual(verifier[1]["task_instruction"], replay.ctx.plan["task_instruction"])
+        self.assertEqual(set(verifier[1]), {"task_instruction", "workspace", "previous", "feedback"})
+        self.assertEqual(verifier[1]["workspace"]["files"], self.author.files)
+        self.assertTrue((replay.ctx.folder / "initial" / "test.sh").is_file())
+        self.assertFalse(replay.ctx.candidates)
+        original["materials"]["S1"]["quote"] = "absent quote"
+        source.write_text(json.dumps(original))
+        with self.assertRaisesRegex(ValueError, "Unverified material"):
+            Pipeline(self.base / "invalid", "Operations", self.author).run(0, "planning", proposal=source)
+
+    def test_offline_dependency_setup_replays_in_independent_solution_workspaces(self):
+        from terminaltaskgenesis.agents.sol_agent.generation import execute_script
+        self.assertEqual(self.generate(until="environment")["result"], "draft")
+        ctx = self.pipeline.ctx
+        script = """test ! -e local/bin/tool
+mkdir -p local/bin out
+printf '%s\\n' '#!/bin/sh' 'sort -u "$1"' >local/bin/tool
+chmod +x local/bin/tool
+PATH="$PWD/local/bin:$PATH" tool in/queue >out/colors
+wc -l <in/queue >out/count
+"""
+        for trial in ("one", "two"):
+            result, captured = execute_script(ctx, trial, script)
+            self.assertEqual(result.code, 0, result.output)
+            self.assertEqual((captured / "out/colors").read_text(), "blue\nred\n")
+            self.assertFalse((captured / "local").exists())
+        self.assertFalse((ctx.environment / "workspace/local").exists())
+
     def test_verifier_owns_only_its_staged_copy(self):
-        from terminaltaskgenesis.agents.initial_verifier import wrapper
+        from terminaltaskgenesis.agents.initial_verifier import staging_script
 
         # Running this fixture as root also exercises a directory uploaded by another UID.
         script = r"""set -eu
-mkdir -p tests/inputs tests/checks upload/bundle
+bundle=$PWD/tests
+work=$PWD/work
+SUBMISSION=$PWD/upload
+mkdir -p tests/inputs work upload/bundle
 printf hello > upload/bundle/data
 chmod 600 upload/bundle/data
 touch upload/bundle/run
 chmod 750 upload/bundle/run
 if [ "$(id -u)" = 0 ]; then chown -R 12345:12345 upload/bundle; fi
 before=$(ls -ln upload/bundle)
-cat > tests/checks/owner.sh <<'CHECK'
-test -z "$(find bundle ! -user "$(id -u)" -print)" &&
-test "$(cat bundle/data)" = hello &&
-test -x bundle/run && test -z "$(find bundle/data ! -perm 0600 -print)"
-CHECK
-cat > tests/test.sh <<'RUNNER'
-""" + wrapper(["owner"], ["bundle"]) + """RUNNER
-APP_DIR="$PWD/upload" VERIFIER_LOG_DIR="$PWD/logs" sh tests/test.sh
-test "$before" = "$(ls -ln upload/bundle)"
-test "$(cat logs/reward.txt)" = 1
+""" + staging_script(["bundle"]) + r"""
+test "$before" = "$(ls -ln "$SUBMISSION/bundle")"
+cd "$work/base"
+test -z "$(find bundle ! -user "$(id -u)" -print)"
+test "$(cat bundle/data)" = hello
+test -x bundle/run
+test -z "$(find bundle/data ! -perm 0600 -print)"
 """
         subprocess.run(["sh", "-ec", script], cwd=self.base, capture_output=True, check=True)
 
-    def test_multifile_handoffs_and_replay(self):
+    def test_multifile_handoffs_and_seven_stage_export(self):
         result = self.generate()
-        self.assertEqual(result["result"], "accepted", result)
+        self.assertEqual(result["result"], "exported", result)
         ctx = self.pipeline.ctx
-        task = self.out / "accepted"
+        task = self.out / "exported"
         self.assertEqual(
             set(p.name for p in task.iterdir()),
             {"README.md", "task.toml", "instruction.md", "environment", "solution", "tests"},
@@ -302,149 +461,165 @@ test "$(cat logs/reward.txt)" = 1
         self.assertIn('"/app/out/count"', (task / "task.toml").read_text())
         self.assertIn('name = "terminaltaskgenesis/', (task / "task.toml").read_text())
         self.assertIn("[metadata]", (task / "task.toml").read_text())
-        self.assertIn("## Verification explanation", (task / "README.md").read_text())
+        explanation = (task / "README.md").read_text()
+        self.assertIn("## Verification explanation", explanation)
+        for key, rule in ctx.criteria.items():
+            self.assertIn(f"### `{key}`", explanation)
+            self.assertIn(rule["text"], explanation)
+            self.assertIn(ctx.grader.files["checks"][key]["source"].strip(), explanation)
         self.assertIn("\n\nYou have 600 seconds", (task / "instruction.md").read_text())
         self.assertIn('"/app/out"', (task / "tests/Dockerfile").read_text())
         self.assertEqual(set(e["stage"] for e in self.events), set(STAGES))
         self.assertEqual([e["seq"] for e in self.events], list(range(1, len(self.events) + 1)))
         self.assertEqual(len(ctx.valid_solutions), 2)
-        self.assertEqual(len([c for c in ctx.candidates if c.role == "solution"]), 4)
+        self.assertEqual(len([c for c in ctx.candidates if c.role == "original"]), 4)
         trials = [x for k, x in self.author.calls if k == "solution"]
-        retry = next(t for t in trials if t["trial"] == 1 and t["observations"])
+        retry = next(t for t in trials if t["observations"] and t["observations"][0]["script"] == "ls -R")
         self.assertIn("queue", retry["observations"][0]["output"])
         for t in trials:
             self.assertEqual(
                 set(t),
                 {
-                    "instruction",
+                    "task_instruction",
                     "files",
-                    "dependencies",
+                    "install",
+                    "directories",
                     "base_image",
-                    "approach",
-                    "trial",
                     "remaining",
                     "observations",
                 },
             )
+            self.assertEqual(t["task_instruction"], ctx.plan["task_instruction"])
             self.assertEqual(t["files"], self.author.files)
-        report = json.loads((self.out / "attempt-00/validation.json").read_text())
-        self.assertEqual(report["held_out"]["invalid"], 2)
-        self.assertEqual(report["held_out"]["valid"], 0)
-        self.assertEqual(report["discrepancies"], [])
-        self.assertEqual(report["grading_passes"], 2)
+            self.assertEqual(t["directories"], [])
+            self.assertEqual(t["install"], "")
+        self.assertEqual(STAGES, ("research", "planning", "environment", "verifier", "solutions",
+                                  "refinement", "judge"))
+        self.assertEqual([e["stage"] for e in self.events if e["action"] == "start"], list(STAGES))
+        self.assertFalse((self.out / "accepted").exists())
+        report = json.loads((ctx.folder / "evaluation.json").read_text())
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["rounds"], 0)
+        self.assertEqual([row["solution_id"] for row in report["cases"]],
+                         [f"solution-{i:03}" for i in range(1, len(ctx.collection) + 1)])
+        self.assertTrue(all(row["match"] for row in report["cases"]))
 
     def test_setup_helpers_require_explicit_solver_steps(self):
-        from terminaltaskgenesis.agents.prompts import PLAN, CREATE
-        from terminaltaskgenesis.runtime import dockerfile
+        self.author.instruction = "First run sh /app/prepare.sh, then report the queue."
+        self.author.initial_state["prepare.sh"] = file_spec("Setup helper.")
+        self.author.files["prepare.sh"] = "mkdir scratch"
+        self.author.smoke = "test ! -e scratch && sh prepare.sh && test -d scratch"
+        self.assertEqual(self.generate(until="environment")["result"], "draft")
+        ctx = self.pipeline.ctx
+        self.assertIn(self.author.instruction, ctx.instruction)
+        self.assertEqual(dockerfile(ctx.workspace).splitlines()[-1], "COPY workspace/ /app/")
+        # Even a smoke check that runs the helper must leave the solver's copy pristine.
+        result = ctx.runtime.execute(ctx.image, "test -f prepare.sh && test ! -e scratch")
+        self.assertEqual(result.code, 0, result.output)
 
-        workspace = dict(base_image="debian:bookworm-slim", install="", files={"init": "mkdir state"})
-        self.assertEqual(dockerfile(workspace).splitlines()[-1], "COPY workspace/ /app/")
-        for prompt in (PLAN, CREATE):
-            self.assertIn("Setup code in a plan is a draft", prompt)
-            self.assertIn("preserve intentional starter defects", prompt)
-            self.assertIn("No setup helper runs automatically", prompt)
-            self.assertIn("smoke changes are discarded", prompt)
-        self.assertIn("including the full directory prefix", PLAN)
-
-    def test_planning_checks_the_original_instruction_in_one_call(self):
-        from terminaltaskgenesis.agents.prompts import PLAN
+    def test_planning_writes_one_instruction_in_one_call(self):
+        from terminaltaskgenesis.agents.plan_agent.prompts import PLAN
 
         self.assertEqual(self.generate(until="planning")["result"], "draft")
-        calls = [prompt for role, prompt in self.author.prompts if role == "planning"]
-        self.assertEqual(calls, [PLAN])
-        original = self.pipeline.ctx.plan["task_specification"]["instruction"]
-        self.assertEqual(original, self.author.instruction)
-        self.assertEqual(self.pipeline.ctx.instruction.count("## Public requirements"), 1)
-        self.assertTrue(self.pipeline.ctx.instruction.startswith(original + "\n"))
-        self.assertLess(PLAN.index("Complete the Task Instruction"), PLAN.index("Extract Public Requirements"))
-        self.assertLess(PLAN.index("Extract Public Requirements"), PLAN.index("Check both directions"))
-        for phrase in (
-            "original task_specification.instruction",
-            "before the runner appends",
-            "Completeness", "Faithfulness", "Consistency", "No extra constraints",
-            "prohibitions and conditional obligations",
-            "a final state cannot prove what happened throughout execution",
-            "could meet all IDs while violating the instruction",
-            "a fact about the starting workspace",
-            "persistent state and metadata",
-            "before emitting any JSON",
-            "sentence by sentence",
-            "required first steps, action limits and failure conditions",
-            "correct the Public Requirements first",
-            "Never rewrite the original instruction",
-        ):
-            self.assertIn(phrase, PLAN)
+        (inputs,) = [x for role, x in self.author.calls if role == "planning"]
+        (sent,) = [prompt for role, prompt in self.author.prompts if role == "planning"]
+        self.assertEqual(sent, expected_prompt("planning", PLAN, inputs))
+        self.assertEqual(sent.count("# Return Format"), 1)
+        self.assertEqual(set(inputs), {"research", "feedback", "previous"})
+        self.assertIsNone(inputs["previous"])
+        ctx = self.pipeline.ctx
+        self.assertEqual(set(ctx.plan), {"task_instruction"})
+        spec = ctx.plan["task_instruction"]
+        self.assertEqual(spec["objective"], self.author.instruction)
+        self.assertEqual(ctx.criteria, spec["success_criteria"])
+        self.assertEqual(ctx.instruction, (ctx.folder / "instruction.md").read_text())
+        self.assertEqual(ctx.instruction.count(spec["objective"]), 1)
+        self.assertEqual(spec["runtime_outputs"], {})
+        for field in ("initial_state", "deliverables"):
+            for path, entry in spec[field].items():
+                line = f"- `{path}` ({entry['type']}) — {entry['description']}"
+                self.assertEqual(ctx.instruction.count(line), 1)
+        self.assertNotIn("## Public requirements", ctx.instruction)
+        for criterion in ctx.criteria.values():
+            self.assertEqual(ctx.instruction.count(criterion["text"]), 1)
         self.assertIn(PLAN, (Path(__file__).resolve().parents[1] / "README.md").read_text())
 
-    def test_planning_prompt_example_passes_unchanged(self):
-        from terminaltaskgenesis.agents.prompts import PLAN
+    def test_planning_prompt_example_preserves_the_public_instruction(self):
+        from terminaltaskgenesis.agents.plan_agent.prompts import PLAN
 
-        example = json.loads(PLAN[PLAN.index("\n{") : PLAN.index("\nFor any other blocker")])
-        self.assertEqual(set(example), {"task_specification", "environment_plan", "refined_rubric", "dropped"})
-        self.assertEqual(set(example["task_specification"]), {"instruction", "metadata", "artifacts", "requirements"})
-        spec = example["task_specification"]
-        requirements = spec["requirements"]
-        self.assertGreater(len(requirements), 1)
-        self.assertEqual(requirements.keys(), example["refined_rubric"].keys())
-        for key, rule in requirements.items():
-            self.assertIn(rule["text"], spec["instruction"])
-            self.assertEqual(example["refined_rubric"][key]["criterion"], rule["text"])
-            self.assertEqual(example["refined_rubric"][key]["from"], ["R1"])
+        example = examples(response_schema("planning", {}))[0]
+        self.assertNotIn("# Return Format", PLAN)
+        self.assertEqual(set(example), {"task_instruction"})
+        spec = example["task_instruction"]
+        criteria = spec["success_criteria"]
+        self.assertEqual(set(criteria), {"keys", "counts"})
+        self.assertEqual(set(spec["deliverables"]), {"counts.json"})
+        self.assertEqual(spec["initial_state"]["words.txt"]["type"], "file")
+        self.assertEqual(spec["deliverables"]["counts.json"]["type"], "file")
+        self.assertEqual(spec["runtime_outputs"], {})
+        for rule in criteria.values():
+            self.assertIn(rule["artifact"], spec["deliverables"])
         base = self.author
 
         def answer(role, prompt, inputs):
             return example if role == "planning" else base(role, prompt, inputs)
 
         self.author = answer
-        self.assertEqual(self.generate(until="planning")["result"], "draft")
-        self.assertEqual(json.loads((self.pipeline.ctx.folder / "plan.json").read_text()), example)
-        env = example["environment_plan"]
-        self.assertEqual(set(env["files"]), {"words.txt"})
-        self.assertEqual(set(example["task_specification"]["artifacts"]), {"counts.json"})
-        self.assertIn("word list", env["smoke"])
-        self.assertNotIn("counts.json", env["smoke"])
+        result = self.generate(until="planning")
+        self.assertEqual(result["result"], "draft", result)
+        ctx = self.pipeline.ctx
+        self.assertEqual(ctx.criteria, criteria)
+        self.assertEqual(ctx.plan, example)
+        self.assertIn(spec["initial_state"]["words.txt"]["description"], ctx.instruction)
+        self.assertEqual(json.loads((ctx.folder / "plan.json").read_text()), example)
 
-    def test_directory_child_listed_in_setup_is_resolved_under_the_deliverable(self):
-        self.author.artifacts = {"report": "Report directory", "count": "Record count"}
-        self.author.instruction = "Run setup.sh. In the report directory, read `data/colors`."
-        base = self.author
+    def test_directory_child_is_scoped_to_its_declared_deliverable(self):
+        self.author.artifacts = {"report": directory_spec("Report directory"), "count": file_spec("Record count")}
+        self.author.rules["colors"] = "List sorted colors in /app/report/data/colors."
+        self.author.instruction = "Read /app/in/queue and submit the report directory and count."
+        result = self.generate(until="environment")
+        self.assertEqual(result["result"], "draft", result)
+        ctx = self.pipeline.ctx
+        self.assertEqual(set(ctx.deliverables), {"report", "count"})
+        self.assertFalse((ctx.environment / "workspace/report").exists())
 
-        def answer(role, prompt, inputs):
-            data = base(role, prompt, inputs)
-            if role == "planning":
-                data["environment_plan"]["files"] = {"setup.sh": "mkdir -p report/data\necho red > report/data/colors\n"}
-            return data
-
-        self.author = answer
-        self.assertEqual(self.generate(until="planning")["result"], "draft")
-
-    def test_verification_paths_stay_scoped_to_one_declared_subtree(self):
-        base = self.author
-        base.artifacts = {"bundle": "Submitted directory", "second": "Second directory"}
-        setup = {"setup.sh": "Create bundle/data/start and second/data/start"}
-
-        def answer(role, prompt, inputs):
-            data = base(role, prompt, inputs)
-            if role == "planning":
-                data["environment_plan"]["files"] = setup
-            return data
-
-        self.author = answer
-        base.rules["colors"] = "In the bundle inspect data/new.bin and data/alt/test.bin."
-        base.rules["colors"] += " Also compare data/shared.bin and unknown/new.bin."
-        base.rules["count"] = "Use data/shared.bin in the second directory."
+    def test_only_declared_starting_directories_authorize_additional_members(self):
+        self.author.initial_state = {"in": directory_spec("Queue files.")}
         for i, (path, accepted) in enumerate((
-            ("data/new.bin", True), ("data/alt/test.bin", True),
-            ("/app/data/new.bin", False), ("data/missing.bin", False),
-            ("unknown/new.bin", False), ("data/shared.bin", False),
+            ("in/data/new.bin", True), ("in/data/alt/test.bin", True),
+            ("data/new.bin", False), ("in-backup/data/new.bin", False),
+            ("unknown/new.bin", False), ("out/colors", False),
         )):
             with self.subTest(path=path):
                 self.out = self.base / str(i)
-                base.instruction = f"Use `{path}` as a verification argument."
-                result = self.generate(until="planning")
-                self.assertEqual(result["result"], "draft" if accepted else "archived")
+                self.author.files = {"in/queue": "red", path: "data"}
+                self.author.instruction = f"Inspect /app/{path}."
+                result = self.generate(until="environment")
+                self.assertEqual(result["result"], "draft" if accepted else "archived", result)
                 if not accepted:
-                    self.assertIn("Unprovided path", result["history"][0]["reason"])
+                    self.assertEqual(result["history"][0]["target"], "environment")
+                    self.assertFalse(any(e["action"] == "build" for e in self.events))
+                    self.assertFalse((self.out / "exported").exists())
+
+    def test_extra_directory_must_belong_to_a_starting_directory(self):
+        base = self.author
+        base.initial_state = {"in": directory_spec("Queue files.")}
+
+        def answer(role, prompt, inputs):
+            data = base(role, prompt, inputs)
+            if role == "environment":
+                data["directories"] = [path]
+            return data
+
+        self.author = answer
+        for i, path in enumerate(("in/empty", "other/empty")):
+            with self.subTest(path=path):
+                self.out = self.base / str(i)
+                result = self.generate(until="environment")
+                self.assertEqual(result["result"], "draft" if i == 0 else "archived", result)
+                if i:
+                    self.assertEqual(result["history"][0]["target"], "environment")
+                    self.assertFalse(any(e["action"] == "build" for e in self.events))
 
     def test_malformed_plan_fields_return_to_planning(self):
         base = self.author
@@ -452,271 +627,281 @@ test "$(cat logs/reward.txt)" = 1
         def answer(role, prompt, inputs):
             data = base(role, prompt, inputs)
             if role == "planning":
-                spec = data["task_specification"]
-                if field == "specification":
-                    data["task_specification"] = []
+                spec = data["task_instruction"]
+                if field == "task_instruction":
+                    data["task_instruction"] = []
                 elif field == "rule":
-                    spec["requirements"]["count"] = None
+                    spec["success_criteria"]["count"] = None
                 elif field == "metadata":
                     spec["metadata"] = {"tags": "invalid"}
+                elif field == "deliverables":
+                    spec["deliverables"] = {}
+                elif field == "unknown_deliverable":
+                    spec["success_criteria"]["count"]["artifact"] = "unknown"
+                elif field.startswith("missing_"):
+                    del spec[field.removeprefix("missing_")]
+                elif field == "untyped_input":
+                    spec["initial_state"] = {"in/queue": "Queue."}
+                elif field == "untyped_output":
+                    spec["deliverables"] = {key: "Report." for key in spec["deliverables"]}
+                elif field == "file_parent":
+                    spec["initial_state"] = {"in": file_spec("Parent."), "in/queue": file_spec("Input.")}
                 else:
-                    data["environment_plan"]["reproduction_steps"] = []
+                    spec[field] = []
             return data
 
         self.author = answer
-        for field in ("specification", "rule", "metadata", "reproduction_steps"):
+        for field in (
+            "task_instruction", "rule", "metadata", "deliverables", "unknown_deliverable",
+            "objective", "background", "input", "initial_state", "runtime_outputs", "constraints",
+            "missing_initial_state", "missing_runtime_outputs", "untyped_input", "untyped_output", "file_parent",
+        ):
             with self.subTest(field=field):
                 self.out = self.base / field
                 result = self.generate(until="planning")
-                self.assertEqual(result["result"], "archived")
+                self.assertEqual(result["result"], "archived", result)
                 self.assertEqual(result["history"][0]["target"], "planning")
                 self.assertFalse(self.pipeline.ctx.plan)
+                self.assertFalse(any(e["stage"] == "environment" for e in self.events))
 
-    def test_rejected_plan_is_shown_to_review_and_retry_only(self):
-        base = self.author
-
-        def answer(role, prompt, inputs):
-            data = base(role, prompt, inputs)
-            if role == "planning" and not inputs["feedback"]:
-                data["task_specification"]["instruction"] += " Read /app/unprovided/file.txt."
-            return data
-
-        self.author = answer
-        result = self.generate(retries=1, until="planning")
-        rejected = json.loads((self.out / "attempt-00/plan.json").read_text())
-        review = next(x for k, x in base.calls if k == "judge")
-        retry = next(x for k, x in base.calls if k == "planning" and x["feedback"])
-        self.assertEqual(review["plan"], rejected)
-        self.assertEqual(review["instruction"], rejected["task_specification"]["instruction"])
-        self.assertEqual(retry["previous"], rejected)
-        self.assertEqual(result["result"], "draft")
-        self.assertNotIn("unprovided", self.pipeline.ctx.instruction)
-
-    def test_declared_directory_child_can_be_named_relative_to_its_container(self):
-        self.author.artifacts = {"report": "Report directory", "count": "Total records"}
+    def test_invalid_artifact_reference_is_corrected_locally(self):
         base = self.author
 
         def answer(role, prompt, inputs):
             data = base(role, prompt, inputs)
             if role == "planning":
-                child = "data/colors" if inputs["feedback"] else "/app/data/colors"
-                data["task_specification"]["instruction"] += (
-                    f" Submit `report/data/colors`. Inside the report, read `{child}`."
+                if inputs["feedback"]:
+                    return {"task_instruction": {"success_criteria": {"colors": {"artifact": "out/colors"}}}}
+                data["task_instruction"]["success_criteria"]["colors"].update(
+                    artifact="unprovided/file.txt", phase="runtime"
                 )
             return data
 
         self.author = answer
-        result = self.generate(retries=1, until="planning")
-        self.assertEqual(result["history"][0]["reason"], "Unprovided path /app/data/colors")
-        self.assertEqual(result["result"], "draft")
+        result = self.generate(until="planning")
+        self.assertEqual(result["result"], "draft", result)
+        self.assertEqual(result["history"], [])
+        self.assertEqual([role for role, _ in base.calls], ["material_score", "research", "planning", "planning"])
+        retry = base.calls[-1][1]
+        self.assertEqual(retry["feedback"]["kind"], "reference")
+        self.assertEqual(retry["feedback"]["field"], ["task_instruction", "success_criteria", "colors", "artifact"])
+        (error,) = [e for e in self.events if e["action"] == "invalid_response"]
+        folder = self.out / "attempt-00"
+        rejected = json.loads((folder / f"rejected-{error['seq']}.json").read_text())
+        self.assertEqual(retry["previous"], rejected)
+        rule = rejected["task_instruction"]["success_criteria"]["colors"]
+        self.assertEqual(rule["artifact"], "unprovided/file.txt")
+        rule["artifact"] = "out/colors"
+        self.assertEqual(rule.pop("phase"), "runtime")
+        self.assertEqual(json.loads((folder / "plan.json").read_text()), rejected)
+        self.assertEqual(self.pipeline.ctx.plan, rejected)
+        self.assertNotIn("unprovided", self.pipeline.ctx.instruction)
 
-    def test_absolute_paths_preserve_spaces_and_punctuation(self):
-        self.author.files = {"data/report v2.bin": "data", "out/a+b": "value"}
-        for i, (path, declared) in enumerate((
-            ("data/report v2.bin", True), ("out/a+b", True),
-            ("data/report v3.bin", False), ("out/a+b-extra", False),
+    def test_required_empty_directory_is_available_at_startup(self):
+        base = self.author
+        base.initial_state["scratch/cache"] = directory_spec("Empty directory.")
+        base.smoke += " && test -d scratch/cache && test -z \"$(ls -A scratch/cache)\""
+
+        def answer(role, prompt, inputs):
+            data = base(role, prompt, inputs)
+            if role == "environment":
+                data["directories"] = ["scratch/cache"]
+            return data
+
+        self.author = answer
+        result = self.generate(until="solutions")
+        self.assertEqual(result["result"], "draft", result)
+        ctx = self.pipeline.ctx
+        self.assertTrue((ctx.environment / "workspace/scratch/cache").is_dir())
+        self.assertNotIn("scratch/cache", ctx.deliverables)
+        for role, inputs in base.calls:
+            if role in ("solution", "solution_judge", "mutation"):
+                self.assertEqual(inputs["directories"], ["scratch/cache"])
+
+    def test_declared_paths_preserve_spaces_and_punctuation(self):
+        self.author.initial_state = {"data/report v2.bin": file_spec("Data."), "out/a+b": file_spec("Value.")}
+        self.author.smoke = "test -s 'data/report v2.bin' && test -s out/a+b"
+        for i, (first, second, accepted) in enumerate((
+            ("data/report v2.bin", "out/a+b", True),
+            ("data/report v3.bin", "out/a+b", False),
+            ("data/report v2.bin", "out/a+b-extra", False),
         )):
-            with self.subTest(path=path):
+            with self.subTest(first=first, second=second):
                 self.out = self.base / str(i)
-                self.author.instruction = f"Read /app/{path} and inspect `/app/{path}`."
-                result = self.generate(until="planning")
-                if declared:
-                    self.assertEqual(result["result"], "draft", result)
-                else:
-                    self.assertEqual(result["history"][0]["target"], "planning")
-                    self.assertIn("Unprovided path", result["history"][0]["reason"])
+                self.author.files = {first: "data", second: "value"}
+                result = self.generate(until="environment")
+                self.assertEqual(result["result"], "draft" if accepted else "archived", result)
+                if not accepted:
+                    self.assertEqual(result["history"][0]["target"], "environment")
+                    self.assertFalse(any(e["action"] == "build" for e in self.events))
 
     def test_runtime_outputs_are_neither_implicit_inputs_nor_deliverables(self):
-        from terminaltaskgenesis.agents.environment import unplanned
-
         base = self.author
-        base.artifacts = {"process": "Submitted processor"}
+        base.artifacts = {"process": file_spec("Submitted processor")}
         base.files = {"data/source.csv": "x\n1\n"}
-        cases = [
-            ["out/result.txt"],
-            ["summary.csv", "out/summary 2.csv"],
-            ["scratch/store.sqlite"],
-            ["runs", "runs/current/item"],
-            ["data/source.csv"],
-        ]
-
-        def answer(role, prompt, inputs):
-            data = base(role, prompt, inputs)
-            if role == "planning":
-                data["environment_plan"]["runtime_outputs"] = {p: "colors" for p in paths}
-            return data
-
-        self.author = answer
-        for i, paths in enumerate(cases):
+        base.initial_state = {"data/source.csv": file_spec("Input table.")}
+        base.smoke = "test -s data/source.csv && test ! -e process"
+        base.instruction = "Submit /app/process to transform /app/data/source.csv."
+        base.rules = {"colors": "The processor writes a summary of the input table."}
+        for i, paths in enumerate((
+            ["out/result.txt"], ["summary.csv", "out/summary 2.csv"], ["scratch/store.sqlite"], ["runs", "runs/current/item"],
+        )):
             with self.subTest(paths=paths):
                 self.out = self.base / str(i)
-                outputs = ", ".join(f"`/app/{path}`" for path in paths)
-                clause = f"On invocation, /app/process reads /app/data/source.csv and produces {outputs}."
-                if len(paths) > 1 and paths[0] == "runs":
-                    clause += "Create one file per item at `/app/runs/<ITEM>`."
-                base.instruction = clause
-                base.rules = {"colors": clause}
-                result = self.generate(until="planning")
+                base.runtime_outputs = {
+                    path: dict(
+                        directory_spec("Reports") if path == "runs" else file_spec("Report"),
+                        producer="process", when="After execution.",
+                    )
+                    for path in paths
+                }
+                result = self.generate(until="environment")
                 self.assertEqual(result["result"], "draft", result)
                 ctx = self.pipeline.ctx
-                self.assertEqual(ctx.artifacts, ["process"])
-                self.assertEqual(set(ctx.plan["environment_plan"]["files"]), set(base.files))
-                self.assertEqual(unplanned(ctx, paths[0]).target, "environment")
+                self.assertEqual(set(ctx.deliverables), {"process"})
+                self.assertEqual(ctx.workspace["files"], base.files)
+                self.assertEqual(ctx.workspace["runtime_outputs"], base.runtime_outputs)
+                self.assertIn("After execution.", ctx.instruction)
+                for path in paths:
+                    self.assertIn(path, ctx.instruction)
+                    self.assertFalse((ctx.environment / "workspace" / path).exists())
 
-    def test_runtime_members_can_share_their_submitted_tree_requirement(self):
+    def test_runtime_members_share_their_submitted_tree_producer(self):
         base = self.author
-        base.artifacts = {"bundle": "Executable and its generated files"}
-        base.instruction = "Run /app/bundle/process to create /app/bundle/a and /app/bundle/b. Submit /app/bundle."
-        base.rules = {"colors": "In /app/bundle run the processor to create both listed files."}
-
-        def answer(role, prompt, inputs):
-            data = base(role, prompt, inputs)
-            if role == "planning":
-                data["environment_plan"]["runtime_outputs"] = {"bundle/a": "colors", "bundle/b": "colors"}
-            return data
-
-        self.author = answer
-        self.assertEqual(self.generate(until="planning")["result"], "draft")
-        self.assertEqual(self.pipeline.ctx.artifacts, ["bundle"])
+        base.artifacts = {"bundle": directory_spec("Executable directory")}
+        base.instruction = "Submit /app/bundle with its processor."
+        base.rules = {"colors": "Run /app/bundle/process to create /app/bundle/a and /app/bundle/b."}
+        base.runtime_outputs = {p: dict(file_spec("Report."), producer="bundle") for p in ("bundle/a", "bundle/b")}
+        result = self.generate(until="environment")
+        self.assertEqual(result["result"], "draft", result)
+        self.assertEqual(set(self.pipeline.ctx.deliverables), {"bundle"})
+        self.assertEqual(self.pipeline.ctx.workspace["runtime_outputs"], base.runtime_outputs)
 
     def test_direct_outputs_and_in_place_edits_keep_their_roles(self):
         for i, files in enumerate(({}, {"result": "Old result"})):
             with self.subTest(files=files):
                 self.out = self.base / str(i)
                 self.author.files = files
-                self.author.artifacts = {"result": "Final result"}
+                self.author.artifacts = {"result": file_spec("Final result")}
                 self.author.instruction = "Submit /app/result with the correct value."
+                self.author.initial_state = {"result": file_spec("Outdated result.")} if files else {}
+                self.author.smoke = "test -s result" if files else "test ! -e result"
                 self.author.rules = {"colors": self.author.instruction}
-                result = self.generate(until="planning")
+                result = self.generate(until="environment")
                 self.assertEqual(result["result"], "draft", result)
-                self.assertEqual(self.pipeline.ctx.artifacts, ["result"])
-                self.assertEqual(set(self.pipeline.ctx.plan["environment_plan"]["files"]), set(files))
+                self.assertEqual(set(self.pipeline.ctx.deliverables), {"result"})
+                self.assertEqual(self.pipeline.ctx.workspace["files"], files)
 
-    def test_runtime_output_does_not_exempt_missing_inputs_or_ambiguous_paths(self):
+    def test_runtime_outputs_require_exact_producers_and_valid_path_records(self):
         base = self.author
-        base.artifacts = {"program": "Processor"}
+        base.artifacts = {"program": file_spec("Processor")}
         base.rules = {"colors": "Run /app/program to create /app/cache/item."}
-
-        def answer(role, prompt, inputs):
-            data = base(role, prompt, inputs)
-            if role == "planning":
-                data["environment_plan"]["runtime_outputs"] = declaration
-            return data
-
-        self.author = answer
-        for i, (declaration, extra) in enumerate((
-            ({"cache/item": "colors"}, "Read /app/cache/source first."),
-            ({"cache/item": "colors"}, "Read /app/cache/item/missing."),
-            ({"cache/item": "colors"}, "Read /app/cache/item.bak."),
-            ({"cache/item": "unknown"}, ""),
-            ({"cache/other": "colors"}, ""),
-            ({"../cache/item": "colors"}, ""),
-            ([], ""),
-            ({}, ""),
+        output = dict(file_spec("Report."), producer="program")
+        for i, declaration in enumerate((
+            {"cache/item": dict(output, producer="unknown")},
+            {"cache/item": dict(output, producer="colors")},
+            {"cache/item": dict(output, producer="program/script")},
+            {"cache/item": dict(output, when=" ")},
+            {"cache/item": dict(output, description=" ")},
+            {"cache/item": dict(output, type="script")},
+            {"cache/item": file_spec("Report.")},
+            {"cache/item": "program"},
+            {"../cache/item": output},
         )):
-            with self.subTest(declaration=declaration, extra=extra):
+            with self.subTest(declaration=declaration):
                 self.out = self.base / str(i)
-                base.instruction = base.rules["colors"] + " " + extra
-                result = self.generate(until="planning")
+                base.runtime_outputs = declaration
+                result = self.generate(until="environment")
+                self.assertEqual(result["result"], "archived", result)
                 self.assertEqual(result["history"][0]["target"], "planning")
-                self.assertFalse(self.pipeline.ctx.plan)
+                self.assertFalse(any(e["stage"] == "environment" for e in self.events))
 
-    def test_legacy_output_needs_a_bound_creation_rule_and_reproduction_order(self):
+    def test_runtime_producer_does_not_exempt_missing_starting_materials(self):
         base = self.author
-        base.artifacts = {"render": "Processor"}
+        base.artifacts = {"render": file_spec("Processor")}
+        base.initial_state["data/template"] = file_spec("Template.")
+        base.instruction = "Submit /app/render to process the supplied template."
+        base.rules = {"colors": "Render the template."}
+        base.runtime_outputs = {"data/template": dict(file_spec("Result."), producer="render")}
+        result = self.generate(until="environment")
+        self.assertEqual(result["result"], "archived", result)
+        self.assertEqual(result["history"][0]["target"], "environment")
+        self.assertIn("data/template", result["history"][0]["reason"])
 
-        def answer(role, prompt, inputs):
-            data = base(role, prompt, inputs)
-            if role == "planning":
-                data["environment_plan"]["reproduction_steps"] = steps
-            return data
-
-        self.author = answer
-        generated = "The invocation must create the new file `/app/out/first`, create `/app/out/second`."
-        run = "Run /app/render. Inspect /app/out/first and /app/out/second."
-        for i, (clause, steps, accepted) in enumerate((
-            (generated, run, True),
-            (generated, "Check /app/out/first before invoking /app/render.", False),
-            ("The invocation must read `/app/out/first`.", run, False),
-            ("The invocation must create the report from `/app/out/first`.", run, False),
-            ("The invocation must not create `/app/out/first`.", run, False),
-        )):
-            with self.subTest(clause=clause, steps=steps):
-                self.out = self.base / str(i)
-                base.instruction = "Submit /app/render. " + clause
-                base.rules = {"colors": clause}
-                result = self.generate(until="planning")
-                self.assertEqual(result["result"], "draft" if accepted else "archived", result)
-
-    def test_trajectory_can_retire_an_intentionally_missing_input_task(self):
-        from terminaltaskgenesis.agents.prompts import REVIEW
+    def test_trajectory_can_attribute_an_input_contradiction_to_planning(self):
+        from terminaltaskgenesis.agents.trajectory_judge.prompts import REVIEW
 
         base = self.author
         base.instruction = "Demonstrate handling of a deliberately absent input at /app/not-supplied."
+        base.initial_state["not-supplied"] = file_spec("Required at startup.")
+        base.files["not-supplied"] = "Starting content"
+        base.smoke = "test ! -e not-supplied"
 
         def answer(role, prompt, inputs):
             if role == "judge":
-                self.assertEqual(prompt, REVIEW)
-                self.assertIn("deliberately absent input", prompt)
-                failure = next(e for e in inputs["trajectory"] if e["action"] == "failure")
-                return {"issues": [dict(
-                    target="research", reason="Missing input is the task itself.", rules=[],
-                    events=[failure["seq"]], counterevidence="No output is produced at this path.",
-                    next_experiment="Select a different task."
-                )]}
+                self.assertEqual(prompt, expected_prompt("judge", REVIEW, inputs))
+                task = inputs["task_instruction"]
+                self.assertIn("deliberately absent input", task["objective"])
+                self.assertIn("not-supplied", task["initial_state"])
+                self.assertCountEqual(task["success_criteria"], base.rules)
+                self.assertFalse(inputs["acceptance"]["passed"])
+                failure = inputs["acceptance"]["failure"]
+                self.assertEqual(failure["stage"], "environment")
+                return retry_review("planning", [failure["seq"]], cause="Input must be both supplied and absent.")
             return base(role, prompt, inputs)
 
         self.author = answer
         result = self.generate()
         self.assertEqual(result["result"], "archived")
-        self.assertEqual(result["history"][0]["target"], "research")
-        self.assertEqual(len(self.pipeline.ctx.archived), 1)
+        decision, = result["history"]
+        self.assertEqual(decision["target"], "planning")
+        self.assertEqual(decision["review"]["finding"]["category"], "task_contradiction")
+        self.assertFalse((self.out / "exported").exists())
 
-    def test_runtime_parameter_and_undeclared_fixed_path(self):
-        base = self.author
-
-        def answer(role, prompt, inputs):
-            data = base(role, prompt, inputs)
-            if role == "planning":
-                path = "<DIR>" if inputs["feedback"] else "FIXED"
-                data["task_specification"]["instruction"] += f" Use `--log-dir <DIR>` to read `{path}/app.log`."
-            return data
-
-        self.author = answer
-        result = self.generate(retries=1, until="planning")
-        self.assertEqual(result["history"][0]["reason"], "Unprovided path /app/FIXED/app.log")
-        self.assertEqual(result["result"], "draft")
+    def test_prose_and_file_contents_do_not_declare_workspace_paths(self):
+        self.author.instruction = "Use `--log-dir <DIR>`. Examples include `FIXED/app.log` and /app/unlisted."
+        self.author.rules["colors"] += " (see /app/examples/other.txt for a hypothetical path)."
+        self.author.files["in/queue"] = "example /app/unused.txt\n"
+        result = self.generate(until="environment")
+        self.assertEqual(result["result"], "draft", result)
+        self.assertEqual(self.pipeline.ctx.workspace["files"], self.author.files)
+        self.assertEqual(self.pipeline.ctx.workspace["runtime_outputs"], {})
 
     def test_numeric_limit_uses_units_only_in_the_description(self):
-        from terminaltaskgenesis.agents.planning import public_condition, validate_measurement
-        from terminaltaskgenesis.core import Problem
+        from terminaltaskgenesis.agents.plan_agent import public_condition, validate_instruction
+        from terminaltaskgenesis.harness.core import Problem
 
         rule = dict(text="Elapsed time in seconds", artifact="run.sh", operator="le", reference=5)
-        validate_measurement("duration", rule, {"run.sh"})
+        task = dict(objective="Measure runtime", initial_state={}, runtime_outputs={},
+                    deliverables={"run.sh": file_spec("Executable")}, success_criteria={"duration": rule})
+        validate_instruction(task)
         self.assertIn("value <= 5", public_condition(rule))
-        with self.assertRaisesRegex(Problem, "invalid reference"):
-            validate_measurement("duration", dict(rule, reference="5 seconds"), {"run.sh"})
+        rule["reference"] = "5 seconds"
+        with self.assertRaises(Problem):
+            validate_instruction(task)
 
     def test_directory_artifact_must_name_a_subdirectory(self):
-        from terminaltaskgenesis.core import relative
+        from terminaltaskgenesis.harness.core import relative
 
         self.assertEqual(relative("submission"), "submission")
         with self.assertRaisesRegex(ValueError, "relative workspace path"):
             relative(".")
 
-    def test_inline_code_quotes_preserve_exact_source(self):
-        from terminaltaskgenesis.agents.research import literal_quote
+    def test_quotes_must_be_verbatim_without_recovery(self):
+        from terminaltaskgenesis.agents.res_agent import literal_quote
 
         text = "Use `lookup()` with `null`. Match `ON CONFLICT` against `NULL`."
-        self.assertEqual(literal_quote(text, "Use `lookup()`"), "Use `lookup()`")
-        self.assertEqual(literal_quote(text, "lookup() with `null`."), "`lookup()` with `null`.")
-        self.assertEqual(literal_quote(text, "Match ON CONFLICT against NULL."), text.split(". ")[1])
-        self.assertFalse(literal_quote(text * 2, "Use lookup()"))
-        self.assertFalse(literal_quote(text, "Use lookup with null."))
-        self.assertFalse(literal_quote(text, "Use `lookup() with null."))
+        self.assertEqual(literal_quote(text * 2, "Use `lookup()`"), "Use `lookup()`")
+        for quote in ("lookup() with `null`.", "Match ON CONFLICT against NULL.",
+                      "Use  `lookup()`", " Use `lookup()`", "Use `lookup() with null."):
+            with self.subTest(quote=quote):
+                self.assertFalse(literal_quote(text, quote))
         self.assertFalse(literal_quote("Use ``a`b`` here", "Use ab here"))
+        short = " ".join(["word"] * 24)
+        self.assertEqual(literal_quote(short, short), short)
+        self.assertFalse(literal_quote(short + " extra", short + " extra"))
 
-    def test_quote_recovery_checks_source_and_length(self):
+    def test_quote_checks_the_cited_source_and_length(self):
         base = self.author
         other = self.base / "other.txt"
         other.write_text("Read `missing` here.")
@@ -725,8 +910,9 @@ test "$(cat logs/reward.txt)" = 1
         def answer(role, prompt, inputs):
             data = base(role, prompt, inputs)
             if role == "research":
-                quote = "Read data " + "word " * 23 if inputs["feedback"] else "Read missing here."
-                data["materials"][0]["quote"] = quote
+                quote = self.doc.read_text() if inputs["feedback"] else other.read_text()
+                for idea in data["ideas"]:
+                    idea["materials"] = [dict(id="S1", quote=quote, fact="The record is available.")]
             return data
 
         pipeline = Pipeline(self.out, "Records", answer, sources=[self.doc, other], runtime=FixtureRuntime())
@@ -735,71 +921,111 @@ test "$(cat logs/reward.txt)" = 1
         self.assertEqual(result["result"], "archived")
 
     def test_provenance_and_public_contract(self):
-        self.assertEqual(self.generate(until="verifier")["result"], "draft")
-        folder = self.out / "attempt-00"
+        result = self.generate(until="verifier")
+        self.assertEqual(result["result"], "draft", result)
+        ctx = self.pipeline.ctx
+        folder = ctx.folder
         proposal = json.loads((folder / "proposal.json").read_text())
         plan = json.loads((folder / "plan.json").read_text())
         self.assertEqual(next(i for k, i in self.author.calls if k == "planning")["research"], proposal)
         self.assertEqual(proposal["materials"]["S1"]["quote"], "daily queue")
-        self.assertEqual(proposal["initial_rubric"]["R1"]["sources"], ["S1"])
-        self.assertEqual(set(plan["environment_plan"]["files"]), set(self.author.files))
-        self.assertEqual(plan["task_specification"]["artifacts"], self.author.artifacts)
+        self.assertEqual(set(proposal), {"task_idea", "materials"})
+        self.assertEqual(set(plan), {"task_instruction"})
+        self.assertEqual(plan, ctx.plan)
+        self.assertEqual(plan["task_instruction"]["deliverables"], self.author.artifacts)
         self.assertNotIn("audit", [k for k, _ in self.author.calls])
+        env = next(i for k, i in self.author.calls if k == "environment")
+        self.assertEqual(env, {"instruction": plan["task_instruction"], "scope": generation_scope(plan["task_instruction"]),
+                               "previous": None, "feedback": None})
         verifier = next(i for k, i in self.author.calls if k == "verifier")
-        self.assertEqual(verifier["refined_rubric"], plan["refined_rubric"])
-        for entry in plan["refined_rubric"].values():
-            self.assertEqual(entry["from"], ["R1"])
-            self.assertIn(entry["criterion"], verifier["instruction"])
-            self.assertNotIn(entry["check"], verifier["instruction"])
-            self.assertNotIn(entry["violation"], verifier["instruction"])
+        self.assertEqual(verifier["task_instruction"], plan["task_instruction"])
+        self.assertNotIn("instruction", verifier)
+        self.assertEqual(set(verifier["workspace"]), {"files", "directories", "base_image", "install"})
+        self.assertEqual(verifier["workspace"]["files"], self.author.files)
+        self.assertEqual(set(ctx.initial.files["checks"]), set(ctx.criteria))
+        for key, rule in ctx.criteria.items():
+            self.assertEqual(rule, verifier["task_instruction"]["success_criteria"][key])
+            self.assertIn(rule["text"], ctx.instruction)
+            script = ctx.initial.files["checks"][key]["source"]
+            self.assertNotIn(script, json.dumps(verifier["task_instruction"]))
+            self.assertNotIn(script, ctx.instruction)
 
-    def test_missing_and_extra_draft_rules_do_not_define_solution_labels(self):
+    def test_missing_or_malformed_public_criteria_stop_at_planning(self):
         base = self.author
-        base.initial = {"colors": base.checks["colors"], "invented": "exit 0"}
 
         def answer(role, prompt, inputs):
             data = base(role, prompt, inputs)
             if role == "planning":
-                draft = data["refined_rubric"]
-                draft["invented"] = dict(draft.pop("count"), criterion="Use the invented tool")
-            if role == "refinement":
-                data["reasons"]["invented"] = "Unpublished implementation restriction"
+                criteria = data["task_instruction"]["success_criteria"]
+                if defect == "empty":
+                    criteria.clear()
+                elif defect == "invalid_id":
+                    criteria["invalid id"] = criteria.pop("count")
+                elif defect == "extra_field":
+                    criteria["count"]["check"] = "Use the invented tool"
+                else:
+                    del criteria["count"][defect]
             return data
 
         self.author = answer
-        result = self.generate()
-        self.assertEqual(result["result"], "accepted", result)
-        ctx = self.pipeline.ctx
-        self.assertEqual(ctx.rules, ["colors", "count"])
-        self.assertNotIn("invented", ctx.instruction)
-        for c in ctx.candidates + ctx.holdout:
-            self.assertEqual(set(c.expected), set(ctx.rules))
-        before = json.loads((ctx.folder / "before.json").read_text())
-        self.assertEqual(
-            before["contract_gaps"],
-            {
-                "missing_rules": ["count"],
-                "extra_rules": ["invented"],
-                "missing_checks": ["count"],
-                "extra_checks": ["invented"],
-            },
-        )
-        change = json.loads((ctx.folder / "revision.json").read_text())
-        self.assertIsNone(change["rubric_diff"]["invented"]["after"])
-        self.assertIsNone(change["rubric_diff"]["count"]["before"])
-        self.assertEqual(set(ctx.rubric), set(ctx.rules))
-        self.assertEqual(set(ctx.grader.files["checks"]), set(ctx.rules))
-        self.assertNotIn("invented", (self.out / "accepted/README.md").read_text())
+        for defect in ("empty", "invalid_id", "extra_field", "text", "artifact", "operator"):
+            with self.subTest(defect=defect):
+                self.out = self.base / defect
+                result = self.generate()
+                self.assertEqual(result["result"], "archived", result)
+                self.assertEqual(result["history"][0]["target"], "planning")
+                self.assertFalse(any(e["stage"] in ("environment", "solutions") for e in self.events))
+                self.assertFalse((self.out / "exported").exists())
 
-    def test_untraceable_rubrics_go_back_to_their_authors(self):
+    def test_unknown_check_stops_at_verifier(self):
+        self.author.initial = {**self.author.checks, "invented": "exit 0"}
+        result = self.generate()
+        self.assertEqual(result["result"], "archived", result)
+        self.assertEqual(result["history"][0]["target"], "verifier")
+        self.assertFalse(any(e["stage"] == "solutions" for e in self.events))
+        self.assertFalse((self.out / "exported").exists())
+
+    def test_missing_initial_check_requires_verifier_retry_before_solving(self):
+        base = self.author
+
+        def answer(role, prompt, inputs):
+            data = base(role, prompt, inputs)
+            if role == "verifier" and not inputs["feedback"]:
+                del data["checks"]["count"]
+            return data
+
+        self.author = answer
+        result = self.generate(1)
+        self.assertEqual(result["result"], "exported", result)
+        self.assertEqual([x.get("target") for x in result["history"]], ["verifier", None])
+        self.assertFalse(any(e["attempt"] == 0 and e["stage"] == "solutions" for e in self.events))
+        ctx = self.pipeline.ctx
+        self.assertEqual(list(ctx.criteria), ["colors", "count"])
+        self.assertEqual(base.revisions, 0)
+        for c in ctx.collection:
+            self.assertEqual(set(c.expected), set(ctx.criteria))
+        evaluation = json.loads((ctx.folder / "evaluation.json").read_text())
+        self.assertEqual(evaluation["errors"], [])
+        self.assertEqual(set(ctx.grader.files["checks"]), set(ctx.criteria))
+        self.assertEqual((self.out / "exported/instruction.md").read_text(), ctx.instruction)
+        self.assertNotIn("invented", (self.out / "exported/README.md").read_text())
+
+    def test_unknown_material_and_empty_criterion_go_back_to_their_authors(self):
         base = self.author
 
         def answer(role, prompt, inputs):
             data = base(role, prompt, inputs)
             if role == "research" and not inputs["feedback"]:
-                data["initial_rubric"]["R1"]["sources"] = ["S2"]
+                for idea in data["ideas"]:
+                    idea["materials"][0]["id"] = "S2"
+            elif role == "research":
+                self.assertEqual(len(inputs["existing_ideas"]), 3)
+                data["ideas"][0].update(
+                    operation="Recover the missing report from a checkpoint.",
+                    outcome="Reconstructed output with a provenance record.",
+                )
             if role == "planning":
-                data["refined_rubric"]["count"]["from"] = ["R2"]
+                data["task_instruction"]["success_criteria"]["count"]["text"] = ""
             return data
 
         self.author = answer
@@ -808,191 +1034,236 @@ test "$(cat logs/reward.txt)" = 1
         self.assertEqual(result["result"], "archived")
 
     def test_mutations_and_judge_coverage(self):
-        from terminaltaskgenesis.agents.trajectory_judge import decide
-
-        self.assertEqual(self.generate()["result"], "accepted")
+        result = self.generate(until="solutions")
+        self.assertEqual(result["result"], "draft", result)
         ctx = self.pipeline.ctx
-        for split, cases in [
-            ("dev", [c for c in ctx.candidates if c.parent]),
-            ("held", ctx.holdout),
-        ]:
-            self.assertEqual({c.parent for c in cases}, {s.name for s in ctx.valid_solutions})
-            self.assertEqual(len(cases), len(ctx.rules))
-            self.assertEqual({c.rule for c in cases}, set(ctx.rules))
-            for case in cases:
-                self.assertEqual(case.role, "mutation")
-                parent = next(s for s in ctx.valid_solutions if s.name == case.parent)
-                self.assertEqual(case.split, split)
-                self.assertIn(parent.script, case.script)
-                self.assertTrue(case.script.endswith(case.edit + "\n"))
+        parents = {s.name: s for s in ctx.valid_solutions}
+        originals = [c for c in ctx.collection if c.role == "original"]
+        mutations = [c for c in ctx.collection if c.role == "mutation"]
+        self.assertEqual(len(originals), 4)
+        self.assertEqual(len(mutations), 3 * len(ctx.rules))
+        self.assertEqual({c.parent for c in mutations}, parents.keys())
+        for rule in ctx.rules:
+            edits = [m for m in mutations if m.rule == rule]
+            self.assertEqual(len({m.edit for m in edits}), 3)
+            self.assertEqual(len({tuple(sorted(m.outputs.items())) for m in edits}), 3)
+            for case in edits:
+                self.assertIn(parents[case.parent].script, case.script)
+                self.assertIn(case.edit, case.script)
                 self.assertEqual(case.expected[case.rule], FAIL)
                 self.assertEqual(case.exit_code, 0)
-        requests = [i for k, i in self.author.calls if k == "cases"]
-        self.assertEqual(len(requests), 4)
+        requests = [i for k, i in self.author.calls if k == "mutation"]
+        self.assertCountEqual([i["target_criterion_id"] for i in requests], ctx.rules)
         for request in requests:
-            self.assertNotIn("boundaries", request)
-            self.assertNotIn("criteria", request)
-            self.assertNotIn("feedback", request)
-        report = json.loads((ctx.folder / "validation.json").read_text())
-        report["cases"] = [r for r in report["cases"] if r["name"] != "held-0-mutation-colors"]
-        self.assertEqual(decide(report, [], ctx.rules)["decision"], "retry")
+            self.assertEqual(set(request), {
+                "task_instruction", "files", "directories", "base_image", "install",
+                "parent", "target_criterion_id", "count",
+            })
+            self.assertEqual(request["task_instruction"], ctx.plan["task_instruction"])
+            self.assertEqual(request["count"], 3)
+        self.assertFalse(any(e["stage"] == "solutions" and e.get("image") == ctx.initial.image
+                             for e in self.events))
 
-    def test_mixed_batch_preserves_alternatives_and_hands_off_only_confirmed_labels(self):
+    def test_mixed_collection_retains_correct_mutations_and_hands_off_every_label(self):
         base = self.author
         base.initial = {**base.checks, "count": "exit 0"}
 
         def answer(role, prompt, inputs):
             data = base(role, prompt, inputs)
-            if role == "solution_judge" and inputs["script"] == "exit 1" and "rules" in data:
-                for item in data["rules"].values():
-                    item.update(status="UNKNOWN", reason="Inconclusive execution")
-            if role == "cases" and inputs["round"] == 0 and "colors" in inputs["targets"]:
-                data["cases"]["colors"]["edit"] = "echo >>out/colors"
+            if role == "mutation" and inputs["count"] == 3 and inputs["target_criterion_id"] == "colors":
+                data["mutations"][0]["edit"] = "echo >>out/colors"
             return data
 
         self.author = answer
-        result = self.generate(1)
-        self.assertEqual(result["result"], "accepted", result)
-        requests = [i for role, i in base.calls if role == "cases" and i["split"] == "dev"]
-        self.assertEqual(
-            [(i["round"], i["targets"]) for i in requests], [(0, ["colors"]), (0, ["count"]), (1, ["colors"])]
-        )
-        self.assertNotEqual(requests[0]["parent"], requests[1]["parent"])
-        self.assertNotEqual(requests[0]["parent"], requests[2]["parent"])
-        self.assertFalse(any(e["attempt"] and e.get("role") == "solution" for e in self.events))
-
+        result = self.generate()
+        self.assertEqual(result["result"], "exported", result)
         ctx = self.pipeline.ctx
-        groups = json.loads((ctx.folder / "labeled_submissions.json").read_text())
-        ids = {key: {s["name"] for s in items} for key, items in groups.items()}
-        self.assertEqual(ids["positive"], {"trial-0-1", "trial-0-2", "dev-0-mutation-colors"})
-        self.assertEqual(ids["negative"], {"trial-0-3", "dev-0-mutation-count", "dev-1-mutation-colors"})
-        self.assertEqual(ids["uncertain"], {"trial-0-4"})
-        self.assertEqual(ids["controls"], {"nop"})
-        for group in groups.values():
-            for case in group:
-                self.assertEqual(case["split"], "dev")
-                self.assertEqual(case, json.loads((self.out / case["evidence_path"]).read_text()))
-                self.assertEqual(case["script"], (self.out / case["script_path"]).read_text())
-                self.assertEqual(digest(self.out / case["artifact_dir"]), case["outputs"])
-                self.assertIn("output", case)
-                self.assertEqual(len(case["vote"]["ballots"]), 3)
-
+        collection = json.loads((ctx.folder / "solution_collection.json").read_text())
+        self.assertEqual(len(collection), 10)
+        self.assertEqual(collection, [c.evidence() for c in ctx.collection])
+        alternative, = [item for item in collection if item["origin"] == "mutation" and item["label"] == PASS]
+        self.assertEqual(alternative["target_criterion_id"], "colors")
+        self.assertIn(alternative["parent_id"], {c.name for c in ctx.valid_solutions})
+        for case, item in zip(ctx.collection, collection):
+            self.assertEqual(item, json.loads((self.out / item["evidence_path"]).read_text()))
+            self.assertEqual(item["script"], (self.out / item["execution"]["script_path"]).read_text())
+            self.assertEqual(self.out / item["execution"]["artifact_dir"], case.artifacts)
+            self.assertEqual({k: v["sha256"] for k, v in item["artifacts"].items() if v["type"] == "file"},
+                             digest(case.artifacts))
+            self.assertTrue(case.unchanged())
+            self.assertIn("output", item["execution"])
+            self.assertTrue(item["evidence_ids"])
+            self.assertEqual(len(item["judge_results"]), 3)
+            self.assertEqual(set(item["criterion_labels"]), set(ctx.rules))
         repair = next(i for role, i in base.calls if role == "refinement")
-        confirmed = groups["positive"] + groups["negative"]
-        self.assertCountEqual(repair["submissions"], confirmed)
-        self.assertEqual(repair["controls"], groups["controls"])
-        self.assertNotIn("trial-0-4", json.dumps(repair))
-        self.assertNotIn("held-", json.dumps(repair))
-        for filename in ("before.json", "after.json", "validation.json"):
-            report = json.loads((ctx.folder / filename).read_text())
-            rows = {r["name"]: r["expected"] for r in report["cases"]}
-            self.assertNotIn("trial-0-4", rows)
-            for c in confirmed:
-                self.assertEqual(rows[c["name"]], c["expected"])
+        by_id = {f"solution-{i:03}": item for i, item in enumerate(collection, 1)}
+        self.assertEqual(json.loads((ctx.folder / "solution-map.json").read_text()),
+                         {name: row["solution_id"] for name, row in by_id.items()})
+        disputed = {e["solution_id"] for e in repair["errors"]}
+        self.assertEqual({s["solution_id"] for s in repair["submissions"]}, disputed)
+        self.assertTrue(disputed <= by_id.keys())
+        # These fixtures contain no generated IDs in the actual submissions or observations.
+        serialized = json.dumps(repair)
+        for item in collection:
+            self.assertNotIn(item["solution_id"], serialized)
+            if item["origin"] == "mutation":
+                self.assertNotIn(item["description"], serialized)
+        for shown in repair["submissions"]:
+            self.assertEqual(set(shown), {"solution_id", "solution", "artifacts", "criterion_labels",
+                                          "overall_label", "judge_results", "execution_evidence"})
+            name = shown["solution_id"]
+            item = by_id[name]
+            self.assertEqual(shown["solution"], item["script"])
+            self.assertEqual(shown["execution_evidence"], dict(id=f"{name}/execution",
+                             exit_code=item["execution"]["exit_code"], output=item["execution"]["output"]))
+            self.assertEqual(shown["criterion_labels"], item["criterion_labels"])
+            self.assertEqual(shown["overall_label"], item["label"])
+            self.assertEqual(len(shown["judge_results"]), 3)
+            for current, source in zip(shown["judge_results"], item["judge_results"]):
+                scope = f"{name}/judge-{source['judge_id']}"
+                self.assertEqual(current["replay"], dict(source["replay"], id=f"{scope}/replay"))
+                for detail, probe in zip(current["experiments"], source["experiments"], strict=True):
+                    self.assertEqual(detail, dict(probe, id=f"{scope}/{probe['id']}"))
+                for actual, raw in zip(current["results"], source["results"], strict=True):
+                    refs = [f"{scope}/{key}" for key in raw["evidence_ids"]]
+                    self.assertEqual(actual, dict(raw, evidence_ids=refs))
+        report = json.loads((ctx.folder / "evaluation.json").read_text())
+        for grades in (repair["grades"], report["cases"]):
+            rows = {r["solution_id"]: r["expected"] for r in grades}
+            self.assertEqual(rows, {name: item["criterion_labels"] for name, item in by_id.items()})
+        self.assertEqual(report["errors"], [])
 
-    def test_uncertain_edit_does_not_skip_other_reviews_or_leak_into_refinement(self):
+    def test_unknown_is_audited_but_excluded_from_mutation_and_refinement(self):
         base = self.author
         base.initial = {**base.checks, "count": "exit 0"}
 
         def answer(role, prompt, inputs):
             data = base(role, prompt, inputs)
-            if role == "solution_judge" and "echo noise1" in inputs["script"] and "rules" in data:
-                data["rules"]["colors"]["status"] = "UNKNOWN"
+            if role == "solution_judge" and inputs["script"] == base.solve and "results" in data:
+                for item in data["results"]:
+                    item.update(status="UNKNOWN", reason="Insufficient information", evidence_ids=[])
             return data
 
         self.author = answer
-        result = self.generate(1)
-        self.assertEqual(result["result"], "accepted", result)
-        ctx = self.pipeline.ctx
-        groups = json.loads((ctx.folder / "labeled_submissions.json").read_text())
-        self.assertEqual([c["name"] for c in groups["uncertain"]], ["dev-0-mutation-colors"])
-        self.assertIn("dev-0-mutation-count", {c["name"] for c in groups["negative"]})
+        result = self.generate(until="refinement")
+        self.assertEqual(result["result"], "draft", result)
         repair = next(i for role, i in base.calls if role == "refinement")
-        self.assertNotIn("dev-0-mutation-colors", json.dumps(repair))
-        self.assertNotIn("echo noise1", json.dumps(repair))
-        self.assertNotIn("dev-1-mutation-count", json.dumps(repair))
-        self.assertIn("dev-1-mutation-colors", repair["incorrect"])
-
-    def test_partial_holdout_retries_only_missing_target_without_reopening_development(self):
-        base = self.author
-
-        def answer(role, prompt, inputs):
-            data = base(role, prompt, inputs)
-            if role == "cases" and inputs["split"] == "held" and inputs["round"] == 0:
-                if "colors" in inputs["targets"]:
-                    data["cases"]["colors"]["edit"] = "echo >>out/colors"
-            return data
-
-        self.author = answer
-        result = self.generate(1)
-        self.assertEqual(result["result"], "accepted", result)
-        self.assertEqual(result["history"][0]["target"], "validation")
-        requests = [i["targets"] for k, i in base.calls if k == "cases" and i["split"] == "held"]
-        self.assertEqual(requests, [["colors"], ["count"], ["colors"]])
-        self.assertEqual(sum(e["action"] == "labeled_submissions" for e in self.events), 1)
         ctx = self.pipeline.ctx
-        self.assertEqual(
-            {c.name for c in ctx.holdout},
-            {"held-0-mutation-colors", "held-0-mutation-count", "held-1-mutation-colors"},
-        )
-        self.assertNotIn("held-", (self.out / "attempt-00/labeled_submissions.json").read_text())
-        self.assertFalse(any(c.split == "held" for c in ctx.development))
+        discarded, = [e for e in self.events if e["action"] == "submission" and e["label"] == UNKNOWN]
+        self.assertTrue(discarded["discarded"])
+        case = json.loads((self.out / discarded["evidence_path"]).read_text())
+        self.assertEqual(case["script"], base.solve)
+        self.assertEqual(set(case["criterion_labels"].values()), {UNKNOWN})
+        self.assertEqual(len(case["judge_results"]), 3)
+        for entry in case["judge_results"]:
+            self.assertEqual({item["status"] for item in entry["results"]}, {UNKNOWN})
+        self.assertNotIn(case["solution_id"], {c.name for c in ctx.collection})
+        self.assertNotIn(case["solution_id"], {c.parent for c in ctx.collection})
+        self.assertEqual(len(repair["grades"]), len(ctx.collection))
+        self.assertNotIn(base.solve, {item["solution"] for item in repair["submissions"]})
 
-    def test_unconfirmed_and_mistargeted_mutations_stop_refinement(self):
+    def test_failed_submission_keeps_other_unknowns_through_export(self):
         base = self.author
 
         def answer(role, prompt, inputs):
             data = base(role, prompt, inputs)
-            if role == "cases" and "colors" in inputs["targets"]:
-                if inputs["round"] == 0:
-                    data["cases"]["colors"]["edit"] = ":"
-                else:
-                    data["cases"]["colors"]["edit"] = "echo 99 >out/count"
+            if role == "solution_judge" and inputs["script"] == base.wrong and "results" in data:
+                for item in data["results"]:
+                    if item["criterion_id"] == "count":
+                        item.update(status=UNKNOWN, reason="Inconclusive", evidence_ids=[])
             return data
 
         self.author = answer
-        result = self.generate(1)
-        self.assertEqual([item["target"] for item in result["history"]], ["solutions", "solutions"])
-        self.assertFalse(any(e["stage"] == "refinement" for e in self.events))
+        result = self.generate()
+        self.assertEqual(result["result"], "exported", result)
+        ctx = self.pipeline.ctx
+        case, = [c for c in ctx.collection if c.script == base.wrong]
+        self.assertEqual(case.status, FAIL)
+        self.assertEqual(case.expected, {"colors": FAIL, "count": UNKNOWN})
+        self.assertFalse(any(role == "refinement" for role, _ in base.calls))
+        review = next(i for role, i in base.calls if role == "judge")
+        row, = [r for r in review["evaluation"]["cases"] if r["expected"]["count"] == UNKNOWN]
+        self.assertEqual(row["expected"], case.expected)
+        self.assertEqual(row["actual"], {"colors": False, "count": True})
+        self.assertTrue(row["match"])
+
+    def test_refinement_only_grades_existing_submissions(self):
+        result = self.generate(until="refinement")
+        self.assertEqual(result["result"], "draft", result)
+        ctx = self.pipeline.ctx
+        mutations = [i for k, i in self.author.calls if k == "mutation"]
+        self.assertCountEqual([i["target_criterion_id"] for i in mutations], ctx.rules)
+        self.assertEqual([i["count"] for i in mutations], [3, 3])
+        self.assertFalse(any(e["stage"] == "refinement" and e["action"] == "request" for e in self.events))
+        self.assertFalse(any(e["action"] == "freeze" for e in self.events))
+        self.assertFalse((self.out / "exported").exists())
         self.assertFalse((self.out / "accepted").exists())
+
+    def test_mutations_can_violate_other_or_multiple_criteria(self):
+        base = self.author
+        edits = ["echo 99 >out/count", "echo missing >>out/colors\necho 77 >out/count", "echo 55 >out/count"]
+
+        def answer(role, prompt, inputs):
+            data = base(role, prompt, inputs)
+            if role == "mutation" and inputs["target_criterion_id"] == "colors":
+                for item, script in zip(data["mutations"], edits):
+                    item["edit"] = script
+            return data
+
+        self.author = answer
+        result = self.generate(until="refinement")
+        self.assertEqual(result["result"], "draft", result)
+        cases = [c for c in self.pipeline.ctx.collection if c.rule == "colors"]
+        self.assertEqual([c.expected["colors"] for c in cases], [PASS, FAIL, PASS])
+        self.assertEqual([c.expected["count"] for c in cases], [FAIL, FAIL, FAIL])
+        self.assertTrue(all(c.status == FAIL for c in cases))
+        self.assertFalse(any(role == "refinement" for role, _ in base.calls))
 
     def test_non_python_edited_artifact(self):
         self.author = ShellFix()
         result = self.generate()
-        self.assertEqual(result["result"], "accepted", result)
-        task = self.out / "accepted"
+        self.assertEqual(result["result"], "exported", result)
+        task = self.out / "exported"
         self.assertIn("/app/scripts/title.sh", (task / "task.toml").read_text())
-        self.assertIn("tr a-z", (task / "solution/solve.sh").read_text())
+        self.assertIn(self.pipeline.ctx.valid_solutions[0].script, (task / "solution/solve.sh").read_text())
 
-    def test_refinement_sees_failed_trials_without_held_out_cases(self):
-        # Keep the valid blank line on the colors parent so the count mutant isolates the false accept.
+    def test_refinement_sees_failed_trials_and_both_error_directions(self):
+        # One duplicate-free report adds a legal blank line. Another miscounts records.
+        self.author.wrong = "mkdir out\nsort -u in/queue > out/colors\necho 9 >out/count"
         self.author.solve += "\necho >>out/colors"
         self.author.initial = {
             "colors": 'test -f out/colors && cmp -s out/colors "$TESTS_DIR/fixtures/colors"',
             "count": "exit 0",
         }
         result = self.generate()
-        self.assertEqual(result["result"], "accepted", result)
+        self.assertEqual(result["result"], "exported", result)
         self.assertEqual(self.author.revisions, 1)
         request = next(x for k, x in self.author.calls if k == "refinement")
-        self.assertTrue(any(c["exit_code"] == 1 for c in request["submissions"]))
-        self.assertTrue(any(not row["match"] for row in request["grades"]))
-        self.assertFalse(any(c["split"] == "held" for c in request["submissions"]))
-
-        diagnosis = request["diagnosis"]
-        self.assertIn("dev-0-mutation-count", diagnosis["false_positives"])
-        self.assertIn("trial-0-1", diagnosis["false_negatives"])
-        self.assertNotIn("nop", diagnosis["false_positives"])
-        self.assertIn("nop", diagnosis["rule_errors"]["count"]["false_positives"])
-        after = json.loads((self.out / "attempt-00/after.json").read_text())
-        self.assertEqual(after["rule_errors"], {})
-        self.assertEqual(after["discrepancies"], [])
+        self.assertNotIn("plan", request)
+        self.assertNotIn("instruction", request)
+        self.assertEqual(request["task_instruction"], self.pipeline.ctx.plan["task_instruction"])
+        self.assertEqual(request["verifier"], self.pipeline.ctx.initial.files)
+        cases = {f"solution-{i:03}": c for i, c in enumerate(self.pipeline.ctx.collection, 1)}
+        failed = next(name for name, c in cases.items() if c.exit_code)
+        self.assertIn(failed, {c["solution_id"] for c in request["grades"]})
+        wrong = next(name for name, c in cases.items() if c.script == self.author.wrong)
+        exemplar = next(name for name, c in cases.items() if c.script == self.author.solve)
+        errors = {(e["solution_id"], e["criterion_id"]): e["error_type"] for e in request["errors"]}
+        self.assertEqual(errors[wrong, "count"], "false_positive")
+        self.assertEqual(errors[exemplar, "colors"], "false_negative")
+        self.assertTrue(any(errors.get((name, "count")) == "false_positive"
+                            for name, c in cases.items() if c.rule == "count"))
+        self.assertTrue(all(e["evidence_ids"] for e in request["errors"]))
+        after = json.loads((self.pipeline.ctx.folder / "evaluation.json").read_text())
+        self.assertEqual(after["errors"], [])
+        self.assertTrue(all(row["match"] for row in after["cases"]))
 
     def test_checks_restore_inputs_and_original_outputs_in_either_order(self):
         from terminaltaskgenesis.agents.initial_verifier import compile_suite, grade
-        from terminaltaskgenesis.core import write_files
+        from terminaltaskgenesis.harness.core import write_files
 
         self.author.files["out/count"] = "starter"
+        self.author.initial_state["out/count"] = file_spec("Stale value.")
         self.author.smoke = "test -s in/queue"
         self.assertEqual(self.generate(until="environment")["result"], "draft")
         ctx = self.pipeline.ctx
@@ -1010,7 +1281,8 @@ touch .leftover""",
 cmp -s out/colors "$TESTS_DIR/fixtures/private" """,
         }
         for label, order in (("forward", checks), ("reverse", dict(reversed(list(checks.items()))))):
-            suite = compile_suite(ctx, dict(checks=order, fixtures={"private": "blue\nred\n"}), label)
+            spec = fixture_suite(order, {"private": "blue\nred\n"}, ctx.artifacts)
+            suite = compile_suite(ctx, spec, label)
             self.assertEqual(grade(ctx, suite, artifacts, label), {"count": True, "colors": False})
         self.assertEqual((artifacts / "out/colors").read_text(), "wrong\n")
 
@@ -1021,55 +1293,64 @@ cmp -s out/colors "$TESTS_DIR/fixtures/private" """,
         ctx = self.pipeline.ctx
         previous = ctx.initial
         ctx.event("checker_error", rule="count", exit_code=2, output="TTG_ERROR count 2\nprivate-note")
-        ctx.feedback = dict(target="verifier", reason="private-note", rules=["count"])
+        ctx.feedback = dict(target="verifier", feedback=dict(
+            issue="The count check aborted.", correction="Rebuild the check using the public criterion.",
+        ))
         ctx.attempt += 1
         ctx.folder.mkdir()
         InitialVerifier().run(ctx)
         request = self.author.calls[-1][1]
         self.assertIsNone(request["previous"])
-        self.assertIn("count", request["feedback"])
+        self.assertIn("count", json.dumps(request["feedback"]))
         self.assertNotIn("private-note", json.dumps(request))
         self.assertTrue(previous.folder.is_dir())
 
-    def test_initial_verifier_only_receives_public_regression_hints(self):
-        from terminaltaskgenesis.agents.initial_verifier import InitialVerifier
-        from terminaltaskgenesis.core import Submission
+    def test_verifier_retry_excludes_private_diagnosis_and_solution_evidence(self):
+        base = self.author
 
-        self.assertEqual(self.generate(until="verifier")["result"], "draft")
-        ctx = self.pipeline.ctx
-        private = Submission("private-name", "private-solution", ctx.folder, {"count": FAIL}, {}, 0,
-                             "mutation", split="regression", rule="count", artifact_dir="private-path/artifacts",
-                             vote={"status": FAIL, "experiments": [{"script": "private-probe"}]})
-        ctx.regressions.append(private)
-        ctx.feedback = dict(target="verifier", reason=json.dumps(private.evidence()), rules=["count", "secret"])
-        ctx.attempt += 1
-        ctx.folder.mkdir()
-        InitialVerifier().run(ctx)
-        request = self.author.calls[-1][1]
-        self.assertEqual(request["regressions"], ["count"])
-        self.assertIn("count", request["feedback"])
-        for token in ("private-", "secret", "vote", "FAIL", "experiments", "submission.json"):
-            self.assertNotIn(token, json.dumps(request))
-        self.assertEqual(ctx.regressions[0].evidence()["vote"]["experiments"][0]["script"], "private-probe")
+        def answer(role, prompt, inputs):
+            if role == "judge" and self.pipeline.ctx.attempt == 0:
+                event = next(e for e in inputs["trajectory"] if e["action"] == "solution_collection")
+                private = next(c for c in self.pipeline.ctx.collection if c.rule == "count")
+                leak = "private-note: " + json.dumps(private.evidence())
+                review = retry_review("verifier", [event["seq"]], category="invalid_evaluation", cause=leak)
+                review["finding"]["feedback"]["correction"] = "private-probe"
+                return review
+            return base(role, prompt, inputs)
 
-    def test_disputed_submission_is_reviewed_again_without_generating_an_unrelated_edit(self):
+        self.author = answer
+        result = self.generate(1)
+        self.assertEqual(result["result"], "exported", result)
+        first, retry = [i for role, i in base.calls if role == "verifier"]
+        self.assertEqual(first["task_instruction"], retry["task_instruction"])
+        self.assertEqual(set(retry["feedback"]), {"issue", "correction"})
+        diagnosis = json.dumps(result["history"][0]["review"])
+        for token in ("private-note", "private-probe", "judge_results", "experiments", "submission.json"):
+            self.assertIn(token, diagnosis)
+            self.assertNotIn(token, json.dumps(retry))
+        self.assertEqual(sum(e["action"] == "solution_collection" for e in self.events), 1)
+
+    def test_invalid_revision_cannot_trigger_another_solution_review(self):
         base = self.author
         base.initial = {**base.checks, "count": "exit 0"}
         requests = []
 
         def answer(role, prompt, inputs):
             if role == "refinement" and not requests:
-                requests.append(inputs)
-                return {"need_evidence": "count", "submission": "dev-0-mutation-count"}
+                case = next(c for c in self.pipeline.ctx.collection if c.rule == "count")
+                requests.append(case.evidence())
+                return {"solution_id": case.name, "criterion_labels": {"count": PASS}}
             return base(role, prompt, inputs)
 
         self.author = answer
-        result = self.generate(1)
-        self.assertEqual(result["result"], "accepted", result)
-        votes = [e for e in self.events if e["action"] == "vote" and e["name"] == "dev-0-mutation-count"]
-        self.assertEqual([e["attempt"] for e in votes], [0, 1])
-        self.assertEqual(votes[0]["ballots"][0]["replay"]["outputs"], votes[1]["ballots"][0]["replay"]["outputs"])
-        self.assertFalse(any(e.get("name") == "dev-1-mutation-count" for e in self.events))
+        result = self.generate(until="refinement")
+        self.assertEqual(result["result"], "draft", result)
+        (original,) = requests
+        current = next(c for c in self.pipeline.ctx.collection if c.name == original["solution_id"])
+        self.assertEqual(current.evidence(), original)
+        calls = [e["role"] for e in self.events if e["stage"] == "refinement" and e["action"] == "request"]
+        self.assertEqual(calls, ["refinement", "refinement"])
+        self.assertTrue(any(e["action"] == "invalid_response" for e in self.events))
 
     def test_saved_source_retains_https_provenance(self):
         url = "https://example.org/issues/17"
@@ -1077,340 +1358,499 @@ cmp -s out/colors "$TESTS_DIR/fixtures/private" """,
         self.generate(until="research")
         self.assertEqual(self.pipeline.ctx.idea["materials"]["S1"]["url"], url)
 
-    def test_solution_retry_still_requests_all_missing_trials(self):
+    def test_no_correct_original_restarts_only_solutions(self):
         base = self.author
+        trials = count()
 
         def answer(role, prompt, inputs):
-            if role == "solution" and not self.pipeline.ctx.attempt:
-                return dict(script=base.wrong, done=True)
-            if role == "judge" and not self.pipeline.ctx.attempt:
-                return {"issues": [dict(target="solutions", reason="duplicate trials", rules=[],
-                                       events=[1], counterevidence="no correct solution",
-                                       next_experiment="Generate distinct methods")]}
+            if role == "solution":
+                return dict(script=base.wrong if next(trials) < 4 else base.solve, done=True)
             return base(role, prompt, inputs)
 
         self.author = answer
-        result = self.generate(1, until="solutions")
-        trials = [e for e in self.events if e["attempt"] == 1 and e["action"] == "trial"]
-        self.assertGreaterEqual(len(trials), 3, result)
+        result = self.generate(until="solutions")
+        self.assertEqual(result["result"], "draft", result)
+        self.assertEqual(result["history"], [])
+        self.assertEqual(next(trials), 8)
+        self.assertEqual(sum(role == "mutation" for role, _ in base.calls), len(base.rules))
+        for stage in ("research", "planning", "environment", "verifier"):
+            self.assertEqual(sum(e["action"] == "start" and e["stage"] == stage for e in self.events), 1)
+        originals = [c for c in self.pipeline.ctx.collection if c.role == "original"]
+        self.assertEqual(len({c.name for c in originals}), 4)
+        self.assertEqual({c.script for c in originals}, {base.solve})
 
-    def test_retry_for_diversity_requires_a_new_solution(self):
+    def test_single_correct_parent_and_wrong_original_are_sufficient(self):
         base = self.author
+        trials = count()
 
         def answer(role, prompt, inputs):
-            if role == "judge" and self.pipeline.ctx.attempt == 0:
-                return {"issues": [dict(target="solutions", reason="same algorithm", rules=[],
-                                       events=[1], counterevidence="different scripts",
-                                       next_experiment="Use a different method")]}
-            if role == "solution" and self.pipeline.ctx.attempt:
-                return dict(script="mkdir out\nawk '!seen[$0]++' in/queue | sort >out/colors\n"
-                                   "sed -n '$=' in/queue >out/count", done=True)
-            return base(role, prompt, inputs)
+            if role == "solution":
+                return dict(script=base.solve if next(trials) == 0 else base.wrong, done=True)
+            data = base(role, prompt, inputs)
+            if role == "mutation":
+                scripts = {
+                    "colors": [
+                        "echo >>out/colors",
+                        "echo >>out/colors; echo >>out/colors",
+                        "echo | cat - out/colors >tmp; mv tmp out/colors",
+                    ],
+                    "count": ["echo 03 >out/count", "echo ' 3 ' >out/count", "echo 0003 >out/count"],
+                }
+                for item, edit in zip(data["mutations"], scripts[inputs["target_criterion_id"]]):
+                    item["edit"] = edit
+            return data
 
         self.author = answer
-        result = self.generate(1)
-        self.assertEqual(result["result"], "accepted", result)
-        self.assertTrue(any(e["attempt"] == 1 and e["action"] == "trial" for e in self.events))
-        self.assertTrue(any(c.name.startswith("trial-1-") for c in self.pipeline.ctx.valid_solutions))
+        result = self.generate(until="solutions")
+        self.assertEqual(result["result"], "draft", result)
+        ctx = self.pipeline.ctx
+        parent, = ctx.valid_solutions
+        self.assertEqual(parent.script, base.solve)
+        self.assertEqual(next(trials), 4)
+        mutations = [c for c in ctx.collection if c.role == "mutation"]
+        self.assertEqual(len(mutations), 6)
+        self.assertTrue(all(c.parent == parent.name and c.status == PASS for c in mutations))
+        self.assertEqual(sum(c.status == FAIL for c in ctx.collection), 3)
 
-    def test_judge_feedback_cannot_export_live_holdout_details(self):
+    def test_checker_errors_are_repaired_without_regenerating_trials(self):
         base = self.author
-        secret = "private-holdout-command"
+        base.initial = {**base.checks, "count": "test -f out/count || exit 1; exit 2"}
+        result = self.generate()
+        self.assertEqual(result["result"], "exported", result)
+        self.assertEqual(sum(role == "verifier" for role, _ in base.calls), 1)
+        self.assertEqual(sum(e["action"] == "solution_collection" for e in self.events), 1)
+        (request,) = [i for k, i in base.calls if k == "refinement"]
+        self.assertTrue(any(e["error_type"] == "checker_error" for e in request["errors"]))
+        self.assertTrue(all(e["attempt"] == 0 for e in self.events))
 
-        def answer(role, prompt, inputs):
-            if role == "judge" and self.pipeline.ctx.attempt == 0:
-                held = self.pipeline.ctx.holdout[0]
-                return {"issues": [dict(target="refinement", reason=held.name, rules=["colors"],
-                                       events=[1], counterevidence="earlier pass", next_experiment=secret)]}
-            return base(role, prompt, inputs)
-
-        self.author = answer
-        result = self.generate(1)
-        self.assertEqual(result["result"], "accepted", result)
-        request = next(x for k, x in base.calls if k == "refinement")
-        self.assertIn("colors", request["feedback"])
-        self.assertNotIn("held-0-", json.dumps(request))
-        self.assertNotIn(secret, json.dumps(request))
-        self.assertIn(secret, json.dumps(self.events))
-
-    def test_grader_retry_reuses_artifacts(self):
-        self.author.initial = {**self.author.checks, "count": "exit 2"}
-        base = self.author
-
-        def answer(role, prompt, inputs):
-            if role == "verifier" and inputs["feedback"]:
-                base.initial = base.checks
-            return base(role, prompt, inputs)
-
-        self.author = answer
-        result = self.generate(1)
-        self.assertEqual(result["result"], "accepted", result)
-        self.assertEqual(result["history"][0]["target"], "verifier")
-        self.assertTrue(any(e["action"] == "reuse" for e in self.events))
-        self.assertFalse(any(e["attempt"] and e.get("role") == "solution" for e in self.events))
-
-    def test_judge_can_inspect_a_revision_that_failed_rescoring(self):
+    def test_unresolved_revisions_keep_advancing_until_five_attempts(self):
         base = self.author
         base.initial = {**base.checks, "count": "exit 0"}
 
         def answer(role, prompt, inputs):
             data = base(role, prompt, inputs)
             if role == "refinement":
-                data["checks"] = {**base.checks, "count": "exit 1"}
+                data["verifier_patch"]["checks"]["count"]["source"] = f"exit 1 # attempt {base.revisions}"
             return data
 
         self.author = answer
         result = self.generate()
         self.assertEqual(result["history"][0]["target"], "refinement")
-        judge = next(i for k, i in base.calls if k == "judge")
-        self.assertEqual(judge["verifier"]["checks"]["count"], "exit 1")
-        self.assertIs(self.pipeline.ctx.grader, self.pipeline.ctx.initial)
-        self.assertEqual(self.pipeline.ctx.rubric, self.pipeline.ctx.draft)
-        self.assertNotEqual(judge["rubric"], self.pipeline.ctx.draft)
-        self.assertTrue(any(e["action"] == "rollback" for e in self.events))
-        self.assertFalse((self.out / "accepted").exists())
+        ctx = self.pipeline.ctx
+        history = json.loads((ctx.folder / "refinement.json").read_text())["history"]
+        self.assertEqual(len(history), 5)
+        self.assertEqual([row["base_version"] for row in history], list(range(5)))
+        self.assertEqual(ctx.initial.files["checks"]["count"]["source"], "exit 0")
+        self.assertEqual(ctx.grader.files["checks"]["count"]["source"], "exit 1 # attempt 5")
+        self.assertTrue(all(row["errors_after"] for row in history))
+        self.assertEqual(sum(e["action"] == "rescore" for e in self.events), 5)
+        self.assertEqual(base.revisions, 5)
+        review, = [i for k, i in base.calls if k == "judge"]
+        self.assertFalse(review["acceptance"]["passed"])
+        self.assertEqual(review["acceptance"]["stage"], "refinement")
+        self.assertEqual(review["evaluation"], json.loads((ctx.folder / "evaluation.json").read_text()))
+        self.assertEqual(review["evaluation"]["rounds"], 5)
+        self.assertEqual(review["verifier"], ctx.grader.files)
+        self.assertFalse((self.out / "exported").exists())
 
-    def test_rollback_regression_and_new_holdout(self):
-        self.author.initial = {**self.author.checks, "count": "exit 0"}
+    def test_followup_repairs_the_current_version_even_when_it_introduces_new_errors(self):
         base = self.author
+        base.initial = {**base.checks, "count": "exit 0"}
 
         def answer(role, prompt, inputs):
             data = base(role, prompt, inputs)
             if role == "refinement" and base.revisions == 1:
-                data["checks"] = {
-                    **base.checks,
-                    "count": 'if grep -q "^7" out/count; then exit 0; fi\n' + base.checks["count"],
-                }
+                data["verifier_patch"]["checks"]["count"]["source"] = "exit 1"
             return data
 
         self.author = answer
-        result = self.generate(1)
-        self.assertEqual(result["result"], "accepted", result)
-        self.assertEqual(result["history"][0]["target"], "refinement")
-        self.assertTrue(any(e["action"] == "rollback" for e in self.events))
+        result = self.generate()
+        self.assertEqual(result["result"], "exported", result)
         ctx = self.pipeline.ctx
-        self.assertEqual([c.name for c in ctx.regressions], ["held-0-mutation-count"])
-        followup = [i for k, i in base.calls if k == "refinement"][-1]
-        self.assertEqual(
-            [c["name"] for c in followup["submissions"] if c["split"] == "regression"],
-            ["held-0-mutation-count"],
-        )
-        self.assertNotIn("held-0-mutation-colors", json.dumps(followup))
-        self.assertTrue(any(e["action"] == "revision" for e in followup["previous_refinements"]))
-        self.assertEqual({c.split for c in ctx.regressions}, {"regression"})
-        self.assertTrue({c.name for c in ctx.holdout}.isdisjoint(c.name for c in ctx.regressions))
-
-    def test_held_out_v0_disagreement_is_repaired_without_replacing_v0(self):
-        self.author.initial = {
-            **self.author.checks,
-            "count": 'if grep -q "^7" out/count; then exit 0; fi\n' + self.author.checks["count"],
-        }
-        result = self.generate(1)
-        self.assertEqual(result["result"], "accepted", result)
-        self.assertEqual(result["history"][0]["target"], "refinement")
-        self.assertEqual(result["history"][0]["rules"], ["count"])
-        self.assertEqual(sum(k == "verifier" for k, _ in self.author.calls), 1)
-        self.assertEqual([c.name for c in self.pipeline.ctx.regressions], ["held-0-mutation-count"])
+        first, followup = [i for k, i in base.calls if k == "refinement"]
+        self.assertEqual(first["verifier"]["checks"]["count"]["source"], "exit 0")
+        self.assertEqual(followup["verifier"]["checks"]["count"]["source"], "exit 1")
+        self.assertEqual({e["error_type"] for e in first["errors"]}, {"false_positive"})
+        self.assertEqual({e["error_type"] for e in followup["errors"]}, {"false_negative"})
+        self.assertTrue(followup["previous_refinements"])
+        self.assertEqual([r["solution_id"] for r in followup["grades"]], [r["solution_id"] for r in first["grades"]])
+        for case in ctx.collection:
+            self.assertNotIn(case.name, json.dumps(followup))
+        history = json.loads((ctx.folder / "refinement.json").read_text())["history"]
+        self.assertEqual([row["base_version"] for row in history], [0, 1])
+        self.assertEqual(history[-1]["errors_after"], [])
+        self.assertEqual(ctx.grader.files["checks"]["count"]["source"], base.checks["count"])
+        self.assertEqual(sum(k == "verifier" for k, _ in base.calls), 1)
+        self.assertEqual(sum(k == "mutation" for k, _ in base.calls), len(base.rules))
 
     def test_stage_retries_and_archive(self):
         self.author.failures = {"research": 1, "planning": 1, "environment": 1, "solution": 4}
-        result = self.generate(3)
+        result = self.generate(3, max_tasks=1)
         self.assertEqual(
             [x["target"] for x in result["history"]], ["research", "planning", "environment", "solutions"]
         )
         self.assertEqual(result["result"], "archived")
-        self.assertFalse((self.out / "accepted").exists())
+        self.assertFalse((self.out / "exported").exists())
         self.assertTrue((self.out / "archive.json").exists())
-        self.assertEqual({e["attempt"] for e in self.author.calls[-1][1]["trajectory"]}, {0, 1, 2, 3})
+        self.assertEqual({e["attempt"] for e in self.events}, {0, 1, 2, 3})
+        self.assertEqual([item["decision"] for item in result["history"]], ["retry"] * 3 + ["archived"])
 
     def test_draft_never_accepted(self):
         self.assertEqual(self.generate(until="planning")["result"], "draft")
         self.assertTrue((self.out / "attempt-00/plan.json").exists())
-        self.assertFalse((self.out / "accepted").exists())
+        self.assertFalse((self.out / "exported").exists())
 
-    def test_frozen_replay_on_inconsistent_grades(self):
-        from unittest.mock import patch
-
-        from terminaltaskgenesis.agents import validation
-
-        compare = validation.compare
-        once = True
-
-        def flaky(ctx, suite, cases, target):
-            nonlocal once
-            rows = compare(ctx, suite, cases, target)
-            if once:
-                rows[0]["match"] = False
-                once = False
-            return rows
-
-        with patch.object(validation, "compare", flaky):
-            result = self.generate(1)
-        self.assertEqual(result["history"][0]["target"], "validation")
-        self.assertEqual(result["result"], "accepted", result)
-        self.assertEqual(
-            (self.out / "attempt-00/held-out.json").read_bytes(),
-            (self.out / "attempt-01/held-out.json").read_bytes(),
-        )
-        self.assertEqual(digest(self.out / "attempt-00/frozen"), digest(self.out / "accepted"))
-        self.assertFalse(any(e["attempt"] and e.get("role") == "cases" for e in self.events))
-
-    def test_environment_prompt_example_builds_the_described_files(self):
-        from terminaltaskgenesis.agents.prompts import CREATE
-
-        request, work = [json.loads(line) for line in CREATE.splitlines() if line.startswith("{")]
+    def test_relabelled_parent_keeps_its_children_and_cannot_be_exported(self):
         base = self.author
+        base.solve += "\necho 4 >out/count"
 
         def answer(role, prompt, inputs):
-            if role == "environment":
-                return work
-            result = base(role, prompt, inputs)
-            if role == "planning":
-                result["environment_plan"] = request["environment_plan"]
-            return result
+            data = base(role, prompt, inputs)
+            if role == "solution_judge" and inputs["script"] == base.solve and "results" in data:
+                # The judge misreads a real observation. Keep the original probe intact.
+                for item in data["results"]:
+                    if item["criterion_id"] == "count":
+                        item.update(status=PASS, reason="Count interpreted as correct")
+            if role == "refinement":
+                error, = inputs["errors"]
+                self.assertEqual((error["criterion_id"], error["expected"], error["actual"]), ("count", PASS, FAIL))
+                key = dict(solution_id=error["solution_id"], criterion_id="count")
+                return dict(
+                    label_updates=[dict(**key, new_label=FAIL)],
+                    decisions=[dict(**key, outcome="reproduced", reason="Four reported for three input records",
+                                    evidence_ids=error["evidence_ids"])],
+                )
+            return data
 
         self.author = answer
-        self.assertEqual(self.generate(until="environment")["result"], "draft")
-        self.assertEqual((self.pipeline.ctx.environment / "workspace/parts.txt").read_text(), "washer\nbolt\n")
-
-    def test_environment_gap_routing(self):
-        from terminaltaskgenesis.agents.environment import EnvAgent
-        from terminaltaskgenesis.core import Problem
-
-        self.author.files["config.ini"] = "mode=slow"
-        self.author.instruction += " Use the additional in/queue.backup file and jq."
-        self.generate(until="planning")
+        result = self.generate()
+        self.assertEqual(result["result"], "exported", result)
         ctx = self.pipeline.ctx
-        ctx.stage = "environment"
-        for report, target, clue in [
-            ("in/queue", "environment", "already planned"),
-            ("POSIX sh and core utilities", "environment", "install"),
-            ("in/queue and config.ini contents", "environment", "every listed file"),
-            ("pinned public Linux image with /bin/sh", "environment", "base image"),
-            ("missing dependency", "environment", "one exact name"),
-            ("out/count", "environment", "deliverable"),
-            ("in/queue.backup", "planning", "in/queue.backup"),
-            ("jq", "planning", "jq"),
-        ]:
-            with self.subTest(report=report):
-                ctx.model = lambda role, prompt, inputs: {"unplanned": report}
-                with self.assertRaises(Problem) as caught:
-                    EnvAgent().run(ctx)
-                self.assertEqual(caught.exception.target, target)
-                self.assertIn(clue, str(caught.exception))
+        original, = [c for c in ctx.collection if c.script == base.solve]
+        self.assertEqual(original.status, PASS)
+        self.assertEqual(json.loads(ctx.collection_path.read_text()), [c.evidence() for c in ctx.collection])
+        final = {c.name: c for c in ctx.candidates}
+        self.assertEqual(final[original.name].expected, {"colors": PASS, "count": FAIL})
+        self.assertEqual(final[original.name].judge_results, original.judge_results)
+        children = [c for c in ctx.collection if c.parent == original.name]
+        self.assertEqual(len(children), 3)
+        for child in children:
+            self.assertEqual(child.evidence(), final[child.name].evidence())
+        review, = [i for role, i in base.calls if role == "judge"]
+        updated, = [r for r in review["submissions"] if r["solution_id"] == original.name]
+        self.assertEqual(updated["label"], PASS)
+        self.assertEqual(updated["criterion_labels"], original.expected)
+        self.assertEqual(updated["effective_label"], FAIL)
+        self.assertEqual(updated["effective_labels"], final[original.name].expected)
+        self.assertEqual(ctx.initial.files, ctx.grader.files)
+        self.assertEqual([c.script for c in ctx.valid_solutions], [base.other])
+        reference = (self.out / "exported/solution/solve.sh").read_text()
+        self.assertIn(base.other, reference)
+        self.assertNotIn(base.solve, reference)
 
-    def test_environment_retry_keeps_failure_and_one_consistent_judge_hint(self):
+    def test_export_freezes_final_verifier_only_after_trajectory_review(self):
+        self.author.initial = {**self.author.checks, "count": "exit 0"}
+        result = self.generate()
+        self.assertEqual(result["result"], "exported", result)
+        ctx = self.pipeline.ctx
+        (review,) = [i for k, i in self.author.calls if k == "judge"]
+        self.assertEqual(review["task_instruction"], ctx.plan["task_instruction"])
+        self.assertNotIn("instruction", review)
+        self.assertNotIn("plan", review)
+        self.assertTrue(review["acceptance"]["passed"])
+        self.assertEqual(review["initial_verifier"], ctx.initial.files)
+        self.assertEqual(review["verifier"], ctx.grader.files)
+        self.assertEqual(result["history"][-1]["review"], dict(decision="PASS", finding=None))
+        self.assertEqual(review["evaluation"], json.loads((ctx.folder / "evaluation.json").read_text()))
+        actions = [event["action"] for event in self.events]
+        self.assertLess(actions.index("review"), actions.index("freeze"))
+        self.assertEqual(digest(self.out / "exported/tests"), digest(ctx.grader.folder))
+        self.assertNotEqual(digest(ctx.initial.folder), digest(ctx.grader.folder))
+        self.assertFalse((self.out / "accepted").exists())
+
+    def test_environment_prompt_example_builds_the_described_files(self):
+        from terminaltaskgenesis.agents.env_agent.prompts import CREATE
+
         base = self.author
-        hint = "Create in/queue and check the initial rows."
-        received = []
+        base.instruction = "Sort the names in ascending order."
+        base.initial_state = {"parts.txt": file_spec("One lowercase name per line.")}
+        base.artifacts = {"sorted.txt": file_spec("Sorted names.")}
+        base.rules = {"colors": "Write each name once per occurrence in ascending order."}
+        examples_used = []
+
+        def answer(role, prompt, inputs):
+            if role != "environment":
+                return base(role, prompt, inputs)
+            self.assertEqual(set(inputs), {"instruction", "scope", "previous", "feedback"})
+            self.assertIsNone(inputs["previous"])
+            self.assertIsNone(inputs["feedback"])
+            spec = inputs["instruction"]
+            self.assertEqual(spec["initial_state"], base.initial_state)
+            self.assertEqual(spec["deliverables"], base.artifacts)
+            self.assertEqual(spec["runtime_outputs"], {})
+            self.assertEqual(prompt, expected_prompt(role, CREATE, inputs))
+            work = examples(response_schema(role, inputs))[0]
+            self.assertEqual(work["files"], {"parts.txt": "x"})
+            self.assertEqual(work["smoke"], "test -d .")
+            self.assertNotIn("runtime_outputs", work)
+            self.assertIn(json.dumps(work, ensure_ascii=False, separators=(",", ":")), prompt)
+            examples_used.append(work)
+            return work
+
+        self.author = answer
+        result = self.generate(until="environment")
+        self.assertEqual(result["result"], "draft", result)
+        (work,) = examples_used
+        folder = self.pipeline.ctx.environment / "workspace"
+        self.assertEqual((folder / "parts.txt").read_text(), work["files"]["parts.txt"])
+        self.assertFalse((folder / "sorted.txt").exists())
+
+    def test_verifier_clarification_rebuilds_changed_inputs_and_preserves_other_criteria(self):
+        for explicit_rebuild in (False, True):
+            with self.subTest(explicit_rebuild=explicit_rebuild):
+                self.out = self.base / f"run-{explicit_rebuild}"
+                base = Author()
+                request = {"needs_planning": [dict(
+                    criterion="count", issue="How are blank lines counted?",
+                    impact="The total depends on whether blanks represent records.",
+                )]}
+                updated = "red\n\nblue\nred\n"
+
+                def answer(role, prompt, inputs):
+                    if role == "verifier" and self.pipeline.ctx.attempt == 0:
+                        return request
+                    if role == "planning" and self.pipeline.ctx.attempt:
+                        self.assertEqual(inputs["feedback"], request)
+                        count = inputs["previous"]["task_instruction"]["success_criteria"]["count"]
+                        patch = dict(success_criteria={"count": dict(count, text="Count only nonblank lines.")})
+                        if not explicit_rebuild:
+                            patch["initial_state"] = {"in/queue": dict(file_spec("Queue with a blank."), content=updated)}
+                        return dict(task_instruction=patch, rebuild_environment=explicit_rebuild)
+                    data = base(role, prompt, inputs)
+                    if role == "environment" and self.pipeline.ctx.attempt:
+                        data["files"] = {"in/queue": updated} if explicit_rebuild else {}
+                    return data
+
+                self.author = answer
+                result = self.generate(1, until="verifier")
+                self.assertEqual(result["result"], "draft", result)
+                self.assertEqual([row["target"] for row in result["history"]], ["planning"])
+                self.assertEqual(sum(role == "environment" for role, _ in base.calls), 2)
+                original = json.loads((self.out / "attempt-00/plan.json").read_text())["task_instruction"]
+                ctx = self.pipeline.ctx
+                self.assertEqual(ctx.rules, list(original["success_criteria"]))
+                self.assertEqual(ctx.criteria["colors"], original["success_criteria"]["colors"])
+                self.assertEqual(ctx.criteria["count"]["text"], "Count only nonblank lines.")
+                self.assertEqual((ctx.initial.folder / "inputs/in/queue").read_text(), updated)
+                self.assertFalse(ctx.candidates)
+
+    def test_environment_ambiguity_routes_to_planning_without_a_local_repair(self):
+        base = self.author
+        question = "Which queue file is authoritative?"
+        requests = []
 
         def answer(role, prompt, inputs):
             if role == "environment":
-                received.append(inputs["feedback"])
-                if len(received) == 1:
-                    return {"unplanned": "in/queue"}
-            if role == "judge":
-                event = next(e for e in inputs["trajectory"] if e["action"] == "failure")
-                issue = dict(
-                    target="environment", reason="Incomplete setup", rules=[],
-                    events=[event["seq"]], counterevidence="Input described",
-                )
-                hints = ["Add extra.ini and rerun smoke.", "Skip in/queue.", hint, hint]
-                return {"issues": [dict(issue, next_experiment=advice) for advice in hints]}
-            return base(role, prompt, inputs)
+                requests.append(inputs)
+                if len(requests) == 1:
+                    return {"needs_planning": question}
+            data = base(role, prompt, inputs)
+            if role == "planning" and inputs["feedback"]:
+                self.assertIn(question, inputs["feedback"])
+                data["task_instruction"]["constraints"] = "Only /app/in/queue is authoritative."
+            return data
+
+        self.author = answer
+        result = self.generate(1, until="environment")
+        self.assertEqual(result["result"], "draft", result)
+        self.assertEqual([item["target"] for item in result["history"]], ["planning"])
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(all(i["feedback"] is None and i["previous"] is None for i in requests))
+        self.assertIn("Only /app/in/queue is authoritative.", requests[1]["instruction"]["constraints"])
+        self.assertFalse(any(e["action"] == "environment_failure" for e in self.events))
+
+    def test_failed_build_is_repaired_locally_with_only_the_prior_environment_and_safe_error(self):
+        class BrokenBuild(FixtureRuntime):
+            def build(self, folder, log, fresh=False):
+                if (folder / "workspace/in/queue").read_text() == "broken draft":
+                    raise RuntimeError(f"package unavailable in {folder} token=private-value")
+                return super().build(folder, log, fresh)
+
+        base = self.author
+
+        def answer(role, prompt, inputs):
+            data = base(role, prompt, inputs)
+            if role == "environment" and not inputs["previous"]:
+                data["files"] = {"in/queue": "broken draft"}
+            return data
+
+        pipeline = Pipeline(self.out, "Queue", answer, sources=[self.doc], runtime=BrokenBuild())
+        result = pipeline.run(0, "environment")
+        self.assertEqual(result["result"], "draft", result)
+        self.assertEqual(result["history"], [])
+        first, repair = [x for role, x in base.calls if role == "environment"]
+        self.assertEqual(first, dict(instruction=pipeline.ctx.plan["task_instruction"],
+                                     scope=generation_scope(pipeline.ctx.plan["task_instruction"]), previous=None, feedback=None))
+        self.assertEqual(set(first), set(repair))
+        self.assertEqual(first["instruction"], repair["instruction"])
+        self.assertEqual(repair["previous"]["files"]["in/queue"], "broken draft")
+        self.assertEqual(repair["feedback"]["kind"], "build")
+        self.assertEqual(repair["feedback"]["field"], ["install"])
+        self.assertIn("package unavailable", repair["feedback"]["actual"])
+        self.assertNotIn("private-value", json.dumps(repair["feedback"]))
+        self.assertNotIn(str(self.out), json.dumps(repair["feedback"]))
+        self.assertEqual((pipeline.ctx.environment / "workspace/in/queue").read_text(), base.files["in/queue"])
+        self.assertEqual(pipeline.ctx.workspace["files"], base.files)
+        failures = [e for e in pipeline.ctx.history if e["action"] == "environment_failure"]
+        self.assertEqual([(e["phase"], e["retry"]) for e in failures], [("build", True)])
+        self.assertFalse(any(k == "judge" for k, _ in base.calls))
+
+    def test_smoke_repair_rebuilds_cleanly_before_continuing(self):
+        base = self.author
+
+        def answer(role, prompt, inputs):
+            data = base(role, prompt, inputs)
+            if role == "environment" and not inputs["previous"]:
+                data["files"] = {"in/queue": ""}
+                data["smoke"] = "test -s in/queue || { echo empty-queue; exit 1; }"
+            return data
+
+        self.author = answer
+        result = self.generate()
+        self.assertEqual(result["result"], "exported", result)
+        self.assertEqual(len(result["history"]), 1)
+        first, repair = [x for role, x in base.calls if role == "environment"]
+        self.assertEqual(set(first), {"instruction", "scope", "previous", "feedback"})
+        self.assertEqual(repair["previous"]["files"], {"in/queue": ""})
+        self.assertEqual(repair["feedback"]["kind"], "smoke")
+        self.assertEqual(repair["feedback"]["field"], ["smoke"])
+        self.assertIn("empty-queue", repair["feedback"]["actual"])
+        self.assertEqual((self.out / "exported/environment/workspace/in/queue").read_text(), base.files["in/queue"])
+        failures = [e for e in self.events if e["action"] == "environment_failure"]
+        self.assertEqual([(e["phase"], e["retry"]) for e in failures], [("smoke", True)])
+
+    def test_debug_stop_routes_failed_smoke_without_running_trajectory_review(self):
+        base = self.author
+
+        def answer(role, prompt, inputs):
+            data = base(role, prompt, inputs)
+            if role == "environment" and self.pipeline.ctx.attempt == 0:
+                data["smoke"] = "echo still-broken; exit 1"
+            return data
 
         self.author = answer
         result = self.generate(retries=1, until="environment")
-        self.assertEqual(result["result"], "draft")
+        self.assertEqual(result["result"], "draft", result)
         (decision,) = result["history"]
         self.assertEqual((decision["decision"], decision["target"]), ("retry", "environment"))
+        failures = [e for e in self.events if e["action"] == "environment_failure"]
+        self.assertEqual([(e["phase"], e["retry"]) for e in failures], [("smoke", True), ("smoke", False)])
         failure = next(e for e in self.events if e["action"] == "failure")
         self.assertIn(failure["seq"], decision["evidence_seq"])
-        self.assertEqual(received, [None, decision["reason"]])
-        self.assertIn(failure["reason"], received[1])
-        self.assertEqual(received[1].count(hint), 1)
-        self.assertNotIn("extra.ini", received[1])
+        first, repair, fresh = [i for role, i in base.calls if role == "environment"]
+        self.assertIn("still-broken", repair["feedback"]["actual"])
+        self.assertEqual(first, fresh)
+        self.assertIsNone(fresh["previous"])
+        self.assertIsNone(fresh["feedback"])
+        self.assertFalse(any(role == "judge" for role, _ in base.calls))
 
-    def test_missing_material_detected_at_earliest_stage(self):
+    def test_missing_material_is_rejected_by_environment_before_smoke_or_verification(self):
         base = self.author
 
         def answer(role, prompt, inputs):
             result = base(role, prompt, inputs)
-            if role == "planning" and not inputs["feedback"]:
-                result["task_specification"]["instruction"] = "Reconcile /app/undelivered/events.dat"
-            if role == "environment" and not inputs["feedback"]:
+            if role == "environment" and self.pipeline.ctx.attempt == 0:
                 result["files"] = {}
             return result
 
         self.author = answer
-        result = self.generate(2)
-        self.assertEqual(result["result"], "accepted", result)
-        self.assertEqual([x.get("target") for x in result["history"]], ["planning", "environment", None])
+        result = self.generate(1)
+        self.assertEqual(result["result"], "exported", result)
+        self.assertEqual([x.get("target") for x in result["history"]], ["environment", None])
+        self.assertIn("in/queue", result["history"][0]["reason"])
+        self.assertEqual(sum(role == "planning" for role, _ in base.calls), 1)
+        self.assertFalse(any(
+            e["attempt"] == 0 and (e["action"] == "build" or e["stage"] == "verifier") for e in self.events
+        ))
 
-    def test_invalid_review_discards_all_issues_and_preserves_failure(self):
+    def test_invalid_review_is_repaired_locally_and_preserves_original_failure(self):
         base = self.author
-        base.failures["planning"] = 1
+        base.smoke = "echo not-ready; exit 1"
+        reviews = []
 
         def answer(role, prompt, inputs):
-            if role == "judge":
-                issue = dict(
-                    target="research", reason="Missing premise", rules=[], events=[1],
-                    counterevidence="Source present", next_experiment="Recheck source",
-                )
-                return {"issues": [issue, dict(issue, events=[])]}
-            return base(role, prompt, inputs)
+            if role != "judge":
+                return base(role, prompt, inputs)
+            reviews.append(inputs)
+            if len(reviews) == 1:
+                return retry_review("environment", [], category="environment_violation")
+            self.assertEqual(inputs["correction"]["previous"]["finding"]["evidence_ids"], [])
+            return dict(decision="RESEARCH", finding=None)
 
         self.author = answer
         result = self.generate()
-        self.assertTrue(any(e["action"] == "review_error" for e in self.events))
-        self.assertEqual(result["history"][0]["target"], "planning")
-        self.assertEqual(result["history"][0]["reason"], "injected failure")
+        self.assertEqual(result["result"], "archived")
+        self.assertEqual(len(reviews), 2)
+        self.assertEqual(reviews[0]["acceptance"], reviews[1]["acceptance"])
+        self.assertEqual(reviews[0]["trajectory"], reviews[1]["trajectory"])
+        decision, = result["history"]
+        self.assertEqual(decision["target"], "research")
+        self.assertEqual(decision["review"], dict(decision="RESEARCH", finding=None))
+        self.assertEqual(decision["reason"], reviews[0]["acceptance"]["failure"]["reason"])
+        self.assertFalse((self.out / "exported").exists())
+
+    def test_review_cannot_waive_a_confirmed_failure_even_after_correction(self):
+        from terminaltaskgenesis.protocols.schemas import InvalidResponse
+
+        base = self.author
+        base.smoke = "exit 1"
+        reviews = []
+
+        def answer(role, prompt, inputs):
+            if role != "judge":
+                return base(role, prompt, inputs)
+            reviews.append(inputs)
+            return dict(decision="PASS", finding=None)
+
+        self.author = answer
+        with self.assertRaises(InvalidResponse):
+            self.generate()
+        self.assertEqual(len(reviews), 2)
+        self.assertFalse(reviews[0]["acceptance"]["passed"])
+        self.assertEqual(reviews[0]["acceptance"]["stage"], "environment")
+        self.assertEqual(reviews[1]["correction"]["previous"], dict(decision="PASS", finding=None))
+        self.assertFalse((self.out / "exported").exists())
+        self.assertFalse(any(e["stage"] == "refinement" for e in self.pipeline.ctx.history))
 
     def test_judge_can_veto_and_route_to_earlier_stage(self):
         base = self.author
+        base.instruction += " The colors must be in descending order."
+        base.rules["colors"] = "Sorted unique colors in ascending order."
 
         def answer(role, prompt, inputs):
-            if role == "judge":
-                return {
-                    "issues": [
-                        dict(
-                            target="solutions",
-                            reason="same approach",
-                            rules=[],
-                            events=[1],
-                            counterevidence="different commands",
-                            next_experiment="try a third approach",
-                        ),
-                        dict(
-                            target="planning",
-                            reason="ambiguous ordering",
-                            rules=["colors"],
-                            events=[
-                                next(e["seq"] for e in inputs["trajectory"] if e["action"] == "contract")
-                            ],
-                            counterevidence="both use sort",
-                            next_experiment="specify ordering",
-                        ),
-                    ]
-                }
-            return base(role, prompt, inputs)
+            if role != "judge":
+                return base(role, prompt, inputs)
+            self.assertTrue(inputs["acceptance"]["passed"])
+            contract = next(e for e in inputs["trajectory"] if e["action"] == "contract")
+            return retry_review("planning", [contract["seq"]], cause="Opposite orderings are required.")
 
         self.author = answer
         result = self.generate()
-        self.assertEqual(result["history"][0]["target"], "planning")
-        self.assertEqual(result["history"][0]["rules"], ["colors"])
-        self.assertIn(
-            next(e["seq"] for e in self.events if e["action"] == "contract"),
-            result["history"][0]["evidence_seq"],
-        )
-        self.assertFalse((self.out / "accepted").exists())
+        decision, = result["history"]
+        self.assertEqual(decision["target"], "planning")
+        self.assertEqual(decision["review"]["decision"], "RETRY")
+        self.assertEqual(decision["reason"], "Opposite orderings are required.")
+        contract = next(e for e in self.events if e["action"] == "contract")
+        self.assertEqual(decision["review"]["finding"]["evidence_ids"], [contract["seq"]])
+        self.assertIn(contract["seq"], decision["evidence_seq"])
+        self.assertFalse((self.out / "exported").exists())
 
     def test_web_to_plan_uses_real_model_envelope(self):
         import io
         from unittest.mock import patch
 
-        from terminaltaskgenesis import web
-        from terminaltaskgenesis.model import Model
+        from terminaltaskgenesis.agents.res_agent import web
+        from terminaltaskgenesis.llm.model import Model
 
         def fetch(url):
             if "api.stackexchange.com" in url:
@@ -1431,18 +1871,7 @@ cmp -s out/colors "$TESTS_DIR/fixtures/private" """,
                 )
             self.fail(url)
 
-        replies = [
-            {"query": "queue logs"},
-            {
-                "task_idea": "Queue report",
-                "initial_rubric": {"R1": {"criterion": "Report the queue accurately", "sources": ["S1"]}},
-                "materials": [
-                    {"id": "S1", "quote": "daily queue", "fact": "daily summary"},
-                    {"id": "S2", "quote": "missing queue counts", "fact": "need counts"},
-                ],
-            },
-            self.author("planning", "", {}),
-        ]
+        roles = []
 
         def respond(req, timeout):
             self.assertNotIn("Authorization", req.headers)
@@ -1450,19 +1879,33 @@ cmp -s out/colors "$TESTS_DIR/fixtures/private" """,
             self.assertEqual(body["model"], "writer")
             self.assertEqual(len(body["messages"]), 2)
             self.assertIn("# Role", body["messages"][0]["content"])
+            self.assertEqual(body["messages"][0]["content"].count("# Return Format"), 1)
+            self.assertEqual(body["response_format"]["type"], "json_schema")
+            self.assertIs(body["response_format"]["json_schema"]["strict"], True)
             self.assertNotIn("missing queue counts", body["messages"][0]["content"])
-            self.assertIsInstance(json.loads(body["messages"][1]["content"]), dict)
-            msg = {"content": json.dumps(replies.pop(0))}
+            inputs = json.loads(body["messages"][1]["content"])
+            self.assertIsInstance(inputs, dict)
+            if "past_queries" in inputs:
+                role = "search"
+            elif "ideas_n" in inputs:
+                role = "research"
+            elif "research" in inputs:
+                role = "planning"
+            else:
+                role = "material_score"
+            roles.append(role)
+            reply = self.author(role, body["messages"][0]["content"], inputs)
+            msg = {"content": json.dumps(encode(reply, response_schema(role, inputs)))}
             return io.BytesIO(json.dumps({"choices": [{"message": msg}]}).encode())
 
         with (
             patch.object(web, "fetch", fetch),
-            patch("terminaltaskgenesis.model.request.urlopen", respond),
+            patch("terminaltaskgenesis.llm.model.request.urlopen", respond),
             patch.dict(os.environ, {"OPENAI_API_KEY": "unused"}, clear=True),
         ):
             client = Model("writer", base_url="http://localhost:4040/v1")
             task = Pipeline(self.out, "Queues", client)
             self.assertEqual(task.run(0, "planning")["result"], "draft")
             self.assertEqual(len(task.ctx.idea["materials"]), 2)
-            self.assertFalse(replies)
+            self.assertEqual(roles, ["material_score", "search", "research", "planning"])
             self.assertNotIn("unused", (self.out / "trajectory.jsonl").read_text())

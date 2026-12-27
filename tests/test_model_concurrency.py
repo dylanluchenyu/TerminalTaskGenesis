@@ -1,13 +1,17 @@
 """Exercise request scheduling without sending network requests or waiting for backoff."""
 
 import io
+import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event, get_ident
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from terminaltaskgenesis.model import MODEL_REQUESTS, Model, RequestGate
+from terminaltaskgenesis.llm.model import MODEL_REQUESTS, Model, RequestGate
+from terminaltaskgenesis.protocols.return_format import examples
+from terminaltaskgenesis.protocols.schemas import response_schema
+from terminaltaskgenesis.protocols.wire import encode
 
 
 class RequestGateTests(unittest.TestCase):
@@ -73,7 +77,7 @@ class RequestGateTests(unittest.TestCase):
                 gate.defer(10)
             clock[0] += delay
 
-        with patch("terminaltaskgenesis.model.monotonic", lambda: clock[0]), patch.object(
+        with patch("terminaltaskgenesis.llm.model.monotonic", lambda: clock[0]), patch.object(
             gate._condition, "wait", wait
         ):
             with gate.slot(), gate.slot():
@@ -118,19 +122,23 @@ class ModelRetryTests(unittest.TestCase):
         self.gate = self.client.request_gate = RequestGate()
         self.now = 0
         self.starts = []
+        self.canonical = response_schema("planning", {})
+        self.example = examples(self.canonical)[0]
 
     def call(self, status, failures):
         def send(req, timeout):
             self.starts.append(self.now)
             if len(self.starts) <= failures:
                 raise HTTPError(req.full_url, status, "error", {}, io.BytesIO())
-            return io.BytesIO(b'{"choices":[{"message":{"content":"{}"}}]}')
+            reply = encode(self.example, self.canonical)
+            message = {"content": json.dumps(reply)}
+            return io.BytesIO(json.dumps({"choices": [{"message": message}]}).encode())
 
         def advance(delay):
             self.now += delay
 
-        with patch("terminaltaskgenesis.model.request.urlopen", send), patch(
-            "terminaltaskgenesis.model.monotonic", lambda: self.now
+        with patch("terminaltaskgenesis.llm.model.request.urlopen", send), patch(
+            "terminaltaskgenesis.llm.model.monotonic", lambda: self.now
         ), patch.object(self.gate._condition, "wait", advance):
             return self.client("planning", "Test", {})
 
@@ -142,7 +150,7 @@ class ModelRetryTests(unittest.TestCase):
             defer(delay)
 
         with patch.object(self.gate, "defer", postpone):
-            self.assertEqual(self.call(429, failures=3), {})
+            self.assertEqual(self.call(429, failures=3), self.example)
         self.assertEqual(self.starts, [0, 90, 270, 630])
 
     def test_429_retry_budget(self):

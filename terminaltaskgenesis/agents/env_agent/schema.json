@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Env model reply",
+  "type": "object",
+  "required": ["base_image", "install", "files", "smoke"],
+  "additionalProperties": false,
+  "properties": {
+    "base_image": {"type": "string", "pattern": "^[\\w./:@-]+$"},
+    "install": {"type": "string", "pattern": "^[^\\u0000]*$"},
+    "files": {
+      "type": "object", "propertyNames": {"$ref": "#/$defs/path"},
+      "additionalProperties": {"type": "string"}
+    },
+    "directories": {"type": "array", "items": {"$ref": "#/$defs/path"}},
+    "smoke": {"type": "string", "pattern": "\\S", "not": {"pattern": "\\u0000"}}
+  },
+  "$defs": {
+    "path": {"type": "string", "pattern": "^[^/\\u0000]+(?:/[^/\\u0000]+)*$", "not": {"pattern": "(^|/)\\.{1,2}(/|$)"}}
+  }
+}

@@ -4,9 +4,9 @@ import os
 import shutil
 from pathlib import Path
 
-from . import web
-from .core import save
-from .model import Model
+from .agents.res_agent import web
+from .harness.core import ResearchConfig, save
+from .llm.model import Model
 from .pipeline import AGENTS, Pipeline
 
 
@@ -23,6 +23,7 @@ def main():
         default=[],
         help="Use these local materials instead of the web",
     )
+    parser.add_argument("--proposal", type=Path, help="Start at Planning with a previous Research proposal.json")
     parser.add_argument("--model", default=os.getenv("MODEL"))
     parser.add_argument("--auditor-model", help="Case generation model and default for the three judges")
     parser.add_argument(
@@ -33,9 +34,21 @@ def main():
     )
     parser.add_argument("--base-url", help="Chat Completions endpoint base, including /v1")
     parser.add_argument("--solutions", type=int, default=4, help="Blind attempts per round")
+    parser.add_argument("--mutations-per-criterion", type=int, default=3, help="Edits per public success criterion")
     parser.add_argument("--steps", type=int, default=3, help="Terminal turns per attempt")
-    parser.add_argument("--retries", type=int, default=2)
+    parser.add_argument("--verifier-syntax-retries", type=int, default=2,
+                        help="Extra attempts to repair invalid Python fragments before building the verifier")
+    parser.add_argument("--refinement-rounds", type=int, default=5,
+                        help="Refinement attempts after the initial evaluation (0–5, zero for scoring only)")
+    parser.add_argument("--retries", type=int, choices=range(4), default=3, help="Stage rollbacks per task")
+    parser.add_argument("--max-tasks", type=int, help="Stop after this many task ideas, including retired ones")
     parser.add_argument("--until", choices=list(AGENTS), help="Stop at this stage and leave a draft")
+    parser.add_argument("--research-rounds", type=int, default=ResearchConfig.max_rounds)
+    parser.add_argument("--max-materials", type=int, default=ResearchConfig.max_materials)
+    parser.add_argument("--top-k", type=int, default=ResearchConfig.top_k)
+    parser.add_argument("--ideas", type=int, default=ResearchConfig.ideas_n)
+    parser.add_argument("--embedding-model", default="", help="Local MiniLM directory for cosine deduplication")
+    parser.add_argument("--similarity-threshold", type=float, default=ResearchConfig.similarity_threshold)
     parser.add_argument("--research-only", action="store_true", help="Search the topic without a model")
     parser.add_argument(
         "--out", type=Path, default=Path("runs") / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -43,6 +56,8 @@ def main():
     args = parser.parse_args()
     try:
         if args.research_only:
+            if args.proposal:
+                parser.error("--research-only cannot reuse a proposal")
             if args.source:
                 parser.error("--research-only searches online. For local sources use --until research")
             report = web.search(args.topic)
@@ -56,9 +71,16 @@ def main():
         if args.until not in {"research", "planning"} and not shutil.which("docker"):
             parser.error("Docker is required from environment onward. Use --until planning for a draft")
         pipeline = Pipeline(
-            args.out, args.topic, model, sources=args.source, solutions=args.solutions, steps=args.steps
+            args.out, args.topic, model, sources=args.source, solutions=args.solutions, steps=args.steps,
+            verifier_syntax_retries=args.verifier_syntax_retries, mutations_per_criterion=args.mutations_per_criterion,
+            refinement_rounds=args.refinement_rounds,
+            research=ResearchConfig(
+                max_rounds=args.research_rounds, max_materials=args.max_materials, top_k=args.top_k,
+                ideas_n=args.ideas, embedding_model=args.embedding_model,
+                similarity_threshold=args.similarity_threshold,
+            ),
         )
-        result = pipeline.run(args.retries, args.until)
+        result = pipeline.run(args.retries, args.until, proposal=args.proposal, max_tasks=args.max_tasks)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     print(result["result"], args.out.resolve())

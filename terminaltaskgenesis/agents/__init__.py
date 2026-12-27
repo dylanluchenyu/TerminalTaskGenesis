@@ -1,1 +1,1 @@
-"""One module per stage of the task generation pipeline."""
+"""One package per stage of the task generation pipeline."""
