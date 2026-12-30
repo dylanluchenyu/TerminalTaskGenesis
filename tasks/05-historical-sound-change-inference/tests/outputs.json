@@ -1,0 +1,176 @@
+{
+  "deliverables": {
+    "solve.py": {
+      "type": "file"
+    }
+  },
+  "runtime_schemas": {
+    "input": null,
+    "input/innovations.tsv": null,
+    "input/contacts.tsv": null,
+    "input/constraints.json": null,
+    "input/origins.tsv": null,
+    "solve.py": null,
+    "output/result.json": {
+      "type": "object",
+      "description": "Optimization result.",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "Whether at least one valid contact-spread history exists.",
+          "enum": [
+            "feasible",
+            "infeasible"
+          ]
+        },
+        "objective": {
+          "type": "object",
+          "description": "Optimal contact objective; zero values are used when status is infeasible.",
+          "properties": {
+            "total_contact_cost": {
+              "type": "string",
+              "description": "Canonical exact non-negative decimal cost."
+            },
+            "contact_edge_innovation_assignments": {
+              "type": "integer",
+              "description": "Number of selected edge-innovation assignments.",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "total_contact_cost",
+            "contact_edge_innovation_assignments"
+          ],
+          "additionalProperties": false
+        },
+        "inheritance_only_link_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Minimum total inheritance-link count, or null if no valid descent-only explanation exists.",
+          "minimum": 0
+        },
+        "histories": {
+          "type": "array",
+          "description": "All retained optimal contact histories in deterministic order.",
+          "items": {
+            "type": "object",
+            "description": "One complete contact history.",
+            "properties": {
+              "origins": {
+                "type": "array",
+                "description": "One selected origin for every innovation with a present observation.",
+                "items": {
+                  "type": "object",
+                  "description": "Innovation origin.",
+                  "properties": {
+                    "innovation": {
+                      "type": "string"
+                    },
+                    "language": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "innovation",
+                    "language"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 0
+              },
+              "edges": {
+                "type": "array",
+                "description": "Selected contact edges, grouped by directed edge and annotated with all assigned innovations.",
+                "items": {
+                  "type": "object",
+                  "description": "Annotated contact edge.",
+                  "properties": {
+                    "source": {
+                      "type": "string"
+                    },
+                    "target": {
+                      "type": "string"
+                    },
+                    "innovations": {
+                      "type": "array",
+                      "description": "Sorted innovations carried by this edge.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "minItems": 1
+                    }
+                  },
+                  "required": [
+                    "source",
+                    "target",
+                    "innovations"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 0
+              },
+              "unexplained_observations": {
+                "type": "array",
+                "description": "Present observations not reached by this history; empty for every feasible history.",
+                "items": {
+                  "type": "object",
+                  "description": "Unexplained observation.",
+                  "properties": {
+                    "language": {
+                      "type": "string"
+                    },
+                    "innovation": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "language",
+                    "innovation"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 0
+              },
+              "total_contact_cost": {
+                "type": "string",
+                "description": "Canonical exact cost for this history."
+              },
+              "contact_edge_innovation_assignments": {
+                "type": "integer",
+                "description": "Number of edge-innovation assignments in this history.",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "origins",
+              "edges",
+              "unexplained_observations",
+              "total_contact_cost",
+              "contact_edge_innovation_assignments"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 0
+        },
+        "infeasibility_reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Non-empty diagnostic when status is infeasible; otherwise null."
+        }
+      },
+      "required": [
+        "status",
+        "objective",
+        "inheritance_only_link_count",
+        "histories",
+        "infeasibility_reason"
+      ],
+      "additionalProperties": false
+    },
+    "output/report.txt": null
+  }
+}

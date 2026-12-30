@@ -1,0 +1,6 @@
+{"topic":"alpha","snapshot":1,"embedding":[0,0]}
+{"topic":"beta","snapshot":1,"embedding":[1,0]}
+{"topic":"alpha","snapshot":2,"embedding":[0.1,0]}
+{"topic":"beta","snapshot":2,"embedding":[1.2,0]}
+{"topic":"alpha","snapshot":3,"embedding":[0.2,0]}
+{"topic":"gamma","snapshot":3,"embedding":[2,0]}

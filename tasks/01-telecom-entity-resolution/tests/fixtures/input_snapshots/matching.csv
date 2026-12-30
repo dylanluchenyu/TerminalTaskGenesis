@@ -1,0 +1,8 @@
+row_id,imsi,pseudonym,line_number,plan
+m5,555,,666,A
+m6,555,,777,A
+m1,111,Shared,,A
+m2,,Shared,222,A
+m3,,Shared,,A
+m4,888,,999,A
+m7,000,,999,A

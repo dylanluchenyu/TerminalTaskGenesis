@@ -11,7 +11,7 @@ def has_negative(ctx):
 
 
 def publish(ctx):
-    # Every attempt has its own trajectory and submission.json, including discarded ones.
+    # Reviewed UNKNOWN submissions remain in the audit trail only.
     ctx.candidates = [case for case in ctx.candidates if case.status != UNKNOWN]
     ctx.collection = tuple(ctx.candidates)
     path = ctx.folder / "solution_collection.json"

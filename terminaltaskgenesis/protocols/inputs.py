@@ -20,7 +20,7 @@ INPUTS = {
 }
 
 # Roles without a feedback channel must keep errors local to this call.
-CORRECTABLE = {*SOLUTION_INPUTS, "judge", "verifier_repair"}
+CORRECTABLE = {*SOLUTION_INPUTS, "judge", "verifier_repair", "refinement"}
 
 
 def input_schema(role):

@@ -13,19 +13,23 @@ from .._prompt import prompt
 
 CREATE = prompt(
     "Env Agent. Prepare the Linux workspace as it must exist before the solver starts.",
-    """scope defines what to generate. instruction describes the task and starting materials.
+    """instruction addresses the solver after setup. scope defines what you must create now.
 On repair, previous is your prior reply and feedback identifies the problem.""",
-    """1. Write each path in scope.files as UTF-8 using its initial_state description.
-Preserve intentional defects. Include empty directories. Additional starter files or
-subdirectories are allowed only under scope.directories. Use paths relative to /app.
+    """1. Author every file in scope.files from its initial_state description. These UTF-8
+contents become the originals supplied to the solver and the baseline for preservation.
+Preserve intentional defects. Put extra starter data only under scope.directories.
+Use exact paths relative to /app.
 2. Choose a versioned public image with /bin/sh and bash. Use noninteractive POSIX sh
 to install missing tools before the runner copies the workspace. Skip unnecessary installs.
-3. In a POSIX sh smoke test exercise each runtime and tool needed by the public interface,
-then check the starting data and expected defects offline in /app. On repair, return the complete corrected proposal.""",
-    """The runner supplies files with content verbatim. Omit them even when empty.
-Deliverables and runtime outputs describe later work. Only prepare a starter version
-where scope calls for one. Never create or require future outputs in smoke.
-If both scope lists are empty, return files as {} and still provide the image and smoke test.
+3. Use the public invocation, when present, to identify required tools and starter
+inputs. In a POSIX sh smoke test exercise those tools and verify the starting data and
+expected defects offline in /app without depending on a submitted program. On repair,
+return the complete corrected proposal.""",
+    """The runner writes fixed content verbatim, including empty files, and creates declared
+directories and parents. Omit these from your reply. Use directories only for additional
+empty subdirectories. The files collection may be empty when scope.files is empty.
+Prepare deliverables or runtime outputs only where initial_state declares a starter.
+Never create or require future outputs in smoke.
 Keep solutions, hidden tests and answer generation out of the image. Use needs_planning
-only for a missing or contradictory prerequisite, such as an unavailable original.""",
+only when a missing or contradictory requirement prevents constructing the initial state.""",
 )

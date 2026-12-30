@@ -91,11 +91,16 @@ def response_schema(role, inputs):
         options = branches(role, inputs, defs)
     except KeyError as exc:
         raise ValueError(f"{role} missing structured input {exc}") from exc
+    if role == "planning":
+        options.append(obj(needs_research=REPAIR))
     if role in {"environment", "solution", "mutation"}:
         options.append(obj(needs_planning=TEXT))
     if role != "judge":
         options.append(obj(missing=TEXT))
     schema = {"anyOf": options}
+    if role in ("verifier", "verifier_repair") or (role == "refinement" and inputs["phase"] == "repair"):
+        # Describe the complete shape without synthesizing arbitrary grading code.
+        schema["examples"] = []
     if defs:
         schema["$defs"] = defs
     return schema
@@ -129,7 +134,7 @@ def validate(schema, value):
             missing = [k for k in error.validator_value if k not in actual]
             path.append(missing[0])
             actual = None
-            expected = "Required field"
+            expected = {"missing": missing} if len(missing) > 1 else "Required field"
         elif error.validator == "additionalProperties":
             extra = [k for k in actual if k not in error.schema.get("properties", {})]
             path.append(extra[0])

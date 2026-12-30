@@ -2,10 +2,11 @@
 
 import shlex
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from ...harness import runtime
 from ...harness.core import artifact_attributes, digest
-from ..plan_agent import handoff_path
+from ...harness.invocation import resolve_case
 
 
 def replay(ctx, case, image, scope):
@@ -35,21 +36,59 @@ clear_outputs() {{
 """
 
 
+def probe_command(case, fixtures):
+    """Execute only the resolved public argv. Every argument and private input is literal."""
+    def printf(text):
+        return shlex.join(["printf", "%b", text.replace("\\", "\\\\").replace("\0", "\\0000")])
+
+    setup = ["unset SUBMISSION"]
+    paths = {}
+    for path in case.get("reset_dirs", []):
+        setup.append(shlex.join(["rm", "-rf", "./" + path]))
+    for binding in case["implicit_files"]:
+        path = binding["path"]
+        if "output" in binding:
+            paths[binding["output"]] = path
+            continue
+        dest = "./" + path
+        setup.append(shlex.join(["mkdir", "-p", "./" + str(Path(path).parent)]))
+        if "workspace" in binding:
+            setup.append(shlex.join(["rm", "-rf", dest]))
+            setup.append(shlex.join(["cp", "-R", "./" + binding["workspace"], dest]))
+        else:
+            if binding["replace"]:
+                setup.append(shlex.join(["rm", "-f", dest]))
+            setup.append(printf(fixtures[binding["fixture"]]) + " > " + shlex.quote(dest))
+    command = shlex.join(["exec", *case["argv"]])
+    if "stdin" in case:
+        command = printf(case["stdin"]) + " | " + command
+    return "\n".join([*setup, command]), paths
+
+
 def experiment(ctx, image, artifacts: Path, label: str, index: int, key: str, request: dict) -> dict:
     task = ctx.plan["task_instruction"]
-    rule = ctx.criteria[key]
-    path = handoff_path(task, rule)
     name = f"probe-{index}"
-    script = request["script"]
-    command = probe_setup(sorted(ctx.deliverables.keys() | task["runtime_outputs"].keys()))
-    command += 'set -- "$SUBMISSION"/' + shlex.quote(path) + "\n" + script
-    result = runtime.execute(ctx, image, command, f"{label}/{name}/{key}",
-                             experiment=artifacts, outputs=ctx.artifacts)
-    record = dict(id=name, rule=key, artifact=rule["artifact"], handoff=path, script=script,
-                  present=(artifacts / path).exists(), probe=dict(exit_code=result.code, output=result.output))
+    scope = f"{label}/{name}/{key}"
+    record = dict(id=name, rule=key)
+    if "invocation" in task:
+        case = resolve_case(task, request["case"], request["fixtures"])
+        script, paths = probe_command(case, request["fixtures"])
+        with TemporaryDirectory() as tmp:
+            capture = Path(tmp) / "outputs"
+            result = runtime.execute(ctx, image, script, scope, experiment=artifacts, outputs=ctx.artifacts,
+                                     capture=capture, capture_outputs=list(paths.values()))
+            record.update(probe=dict(exit_code=result.code, stdout=result.output, stderr=result.stderr),
+                          output_paths=paths,
+                          outputs=inventory(capture, artifact_attributes(capture), digest(capture)))
+    else:
+        script = request["script"]
+        command = probe_setup(sorted(ctx.deliverables.keys() | task["runtime_outputs"].keys()))
+        result = runtime.execute(ctx, image, command + script, scope, experiment=artifacts, outputs=ctx.artifacts)
+        record["probe"] = dict(exit_code=result.code, output=result.output)
+    record["script"] = script
     if "reference" in request:
         reference = request["reference"]
-        result = runtime.execute(ctx, image, reference, f"{label}/{name}/{key}/reference")
+        result = runtime.execute(ctx, image, reference, f"{scope}/reference")
         record.update(reference_script=reference, reference=dict(exit_code=result.code, output=result.output))
     ctx.event("experiment", scope=label, **record)
     return record
@@ -57,14 +96,18 @@ def experiment(ctx, image, artifacts: Path, label: str, index: int, key: str, re
 
 def artifact_inventory(candidate):
     """Send the hashes and at most 4 KiB of text from this submission."""
-    files = {path: attrs.copy() for path, attrs in candidate.attributes.items()}
+    return inventory(candidate.artifacts, candidate.attributes, candidate.outputs)
+
+
+def inventory(root, attributes, outputs):
+    files = {path: attrs.copy() for path, attrs in attributes.items()}
     remaining = 4096
-    for path, checksum in candidate.outputs.items():
+    for path, checksum in outputs.items():
         item = files[path]
         item["sha256"] = checksum
         if not remaining:
             continue
-        with (candidate.artifacts / path).open("rb") as stream:
+        with (root / path).open("rb") as stream:
             data = stream.read(remaining + 1)
         if b"\0" not in data:
             item.update(

@@ -1,20 +1,28 @@
 """Stage five has three model interfaces. Evidence names are local to a review."""
 
-from ...protocols.schemas import BOOL, INT, POSITIVE, PUBLIC, S, TEXT, InvalidResponse, arr, choice, obj, optional
+from ...harness.invocation import case_schema, resolve_case
+from ...protocols.schemas import (
+    BOOL, INT, POSITIVE, PUBLIC, S, TEXT, InvalidResponse, arr, choice, contract, obj, optional,
+)
 
 SCRIPT = {**TEXT, "not": {"pattern": r"\u0000"}}
+SHELL_COMMAND = dict(SCRIPT, description="Complete POSIX shell command executed by /bin/sh -ec in a fresh workspace.")
 OBSERVATION = obj(exit_code=INT, output=S)
 REPLAY = obj(exit_code=INT, output=S, outputs=dict(type="object", additionalProperties=TEXT))
-PROBE = optional(obj(id=TEXT, rule=TEXT, artifact=TEXT, handoff=TEXT, present=BOOL,
-                     script=SCRIPT, probe=OBSERVATION, reference_script=SCRIPT, reference=OBSERVATION),
-                 "reference", "reference_script")
 ARTIFACT = optional(obj(type=choice(["file", "directory"]), mode=TEXT, sha256=TEXT,
                         preview=S, truncated=BOOL), "sha256", "preview", "truncated")
-REVIEW = dict(**PUBLIC, script=SCRIPT, exit_code=INT, output=S,
-              artifacts=dict(type="object", additionalProperties=ARTIFACT),
+INVENTORY = dict(type="object", additionalProperties=ARTIFACT)
+PROBE_FIELDS = dict(id=TEXT, rule=TEXT, script=SCRIPT, reference_script=SCRIPT, reference=OBSERVATION)
+PROBE = {"anyOf": [
+    optional(obj(**PROBE_FIELDS, probe=OBSERVATION), "reference", "reference_script"),
+    optional(obj(**PROBE_FIELDS, probe=obj(exit_code=INT, stdout=S, stderr=S),
+                 output_paths=dict(type="object", additionalProperties=TEXT), outputs=INVENTORY),
+             "reference", "reference_script"),
+]}
+REVIEW = dict(**PUBLIC, script=SCRIPT, exit_code=INT, output=S, artifacts=INVENTORY,
               replay=REPLAY, remaining=dict(INT, minimum=0), experiments=arr(PROBE))
 INPUTS = {
-    "solution": obj(**PUBLIC, remaining=POSITIVE, observations=arr(obj(script=SCRIPT, exit_code=INT, output=S))),
+    "solution": obj(**PUBLIC, remaining=POSITIVE, observations=arr(obj(shell_command=SHELL_COMMAND, **OBSERVATION["properties"]))),
     "mutation": obj(**PUBLIC, parent=SCRIPT, target_criterion_id=TEXT, count=POSITIVE),
     "solution_judge": obj(**REVIEW, judge_id=dict(POSITIVE, maximum=3)),
 }
@@ -29,9 +37,30 @@ def check_inputs(role, inputs):
             raise ValueError("Expected ordered experiments for this review")
 
 
+def probe_schema(task, **target):
+    if "invocation" in task:
+        fixtures = dict(type="object", propertyNames=contract("plan_agent")["$defs"]["path"],
+                        additionalProperties=S, examples=[{}])
+        return optional(obj(**target, case=case_schema(task), fixtures=fixtures, reference=SCRIPT), "reference")
+    return optional(obj(**target, script=SCRIPT, reference=SCRIPT), "reference")
+
+
+def check_probe(task, request, reply, index):
+    if "invocation" in task:
+        try:
+            resolve_case(task, request["case"], request["fixtures"])
+        except ValueError as exc:
+            raise InvalidResponse(str(exc), reply, dict(
+                kind="reference", field=["run", index, "case"], actual=request["case"], expected=str(exc),
+            )) from exc
+
+
 def replies(role, inputs):
     if role == "solution":
-        return [obj(script=SCRIPT, done=BOOL)]
+        done = dict(BOOL, description="False to explore or test. True to submit this command if it exits zero.")
+        action = obj(shell_command=SHELL_COMMAND, done=done)
+        action["examples"] = [dict(shell_command="pwd\nls -la", done=False)]
+        return [action]
     if role == "mutation":
         n = inputs["count"]
         edits = arr(obj(edit=SCRIPT, description=TEXT), minItems=n, maxItems=n)
@@ -40,7 +69,7 @@ def replies(role, inputs):
     ids = list(inputs["task_instruction"]["success_criteria"])
     options = []
     if inputs["remaining"]:
-        command = optional(obj(script=SCRIPT, reference=SCRIPT), "reference")
+        command = probe_schema(inputs["task_instruction"])
         run = optional(obj(**dict.fromkeys(ids, command)), *ids)
         options.append(obj(run=dict(run, minProperties=1)))
 
@@ -73,6 +102,9 @@ def check_coverage(ids, reply):
 
 
 def check_reply(role, inputs, reply):
+    if role == "solution_judge" and "run" in reply:
+        for key, request in reply["run"].items():
+            check_probe(inputs["task_instruction"], request, reply, key)
     if role == "solution_judge" and "results" in reply:
         check_coverage(inputs["task_instruction"]["success_criteria"], reply)
     if role == "mutation" and "mutations" in reply:

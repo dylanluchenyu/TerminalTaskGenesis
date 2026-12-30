@@ -28,39 +28,9 @@ AGENTS = {
 JUDGE = TrajectoryJudge()
 
 
-def restricted_feedback(ctx, finding):
-    """Reconstruct advice from authorized objects. No reviewer prose crosses a role boundary."""
-    target = finding["target"]
-    if target == "solutions":
-        return None  # Blind generation and independent panels start from their original inputs.
-    issue, correction = {
-        "research": ("The premise needs revision.", "Ground a distinct idea in the topic and cited material."),
-        "planning": ("The public task definition needs clarification.",
-                     "Reconcile the objective, starting state and observable success conditions."),
-        "environment": ("The starting environment needs correction.",
-                        "Rebuild the declared initial state and verify the required dependencies."),
-        "verifier": ("The initial checks need correction.",
-                     "Rebuild executable checks against the public conditions and starting state."),
-        "refinement": ("The effective grading needs correction.",
-                       "Reconcile the current checks and labels with the public conditions and recorded evidence."),
-    }[target]
-    if target in ("planning", "verifier", "refinement") and ctx.plan:
-        ids = set(finding["evidence_ids"])
-        cited = [e for e in ctx.history[ctx.task_start:] if e["seq"] in ids]
-        refs = {e.get("rule") or e.get("criterion_id") for e in cited}
-        refs.update(d.get("criterion_id") for e in cited if e["action"] in ("compare", "rescore", "refinement_failed")
-                    for d in e["errors"])
-        refs.update(d["criterion"] for e in cited if e["action"] == "ambiguity"
-                    and e["role"] in ("verifier", "refinement") for d in e["feedback"]["needs_planning"])
-        public = sorted(ctx.criteria.keys() & refs)
-        if public:
-            issue += " Review " + ", ".join(public) + "."
-    return dict(issue=issue, correction=correction)
-
-
 class Pipeline:
     def __init__(
-        self, output, topic, model, *, sources=(), runtime=None, solutions=4, steps=3, mutations_per_criterion=3,
+        self, output, topic, model, *, sources=(), runtime=None, solutions=4, steps=Run.steps, mutations_per_criterion=3,
         research=None, previous_ideas=(), verifier_syntax_retries=2, refinement_rounds=5,
     ):
         self.ctx = Run(
@@ -80,6 +50,8 @@ class Pipeline:
             if ctx.sources or until == "research":
                 raise ValueError("A recorded proposal starts at planning and replaces source selection")
             ctx.idea = read_proposal(Path(proposal))
+            if ctx.idea["task_idea"] not in ctx.idea_history:
+                ctx.idea_history.append(ctx.idea["task_idea"])
         ctx.root.mkdir(parents=True, exist_ok=False)
         ctx.event(
             "run",
@@ -116,7 +88,7 @@ class Pipeline:
             ctx.folder.mkdir()
             evaluation = failure = None
             review = None
-            problem = False
+            problem = direct = False
             for stage in STAGES[STAGES.index(start):-1]:
                 ctx.stage = stage
                 ctx.event("start")
@@ -144,12 +116,22 @@ class Pipeline:
                     action = "failure" if problem else "execution_error"
                     seq = ctx.event(action, target=target, reason=str(exc), error=type(exc).__name__)
                     failure = dict(target=target, reason=str(exc), evidence_seq=[seq])
+                    if problem and exc.criterion_ids:
+                        failure["criterion_ids"] = exc.criterion_ids
+                    if stage == "planning" and target == "research":
+                        failure["feedback"] = exc.feedback
+                        direct = True
+                    elif stage == "refinement" and target in ("solutions", "verifier"):
+                        if target == "verifier":
+                            failure["feedback"] = exc.feedback
+                        direct = True
                     break
                 if until == stage:
                     ctx.event("draft", through=stage)
                     return self.finish(history, "draft")
 
-            if not until and (failure is None or problem):
+            # Direct returns use the same retry budget without a separate audit.
+            if not until and not direct and (failure is None or problem):
                 ctx.stage = "judge"
                 try:
                     review = JUDGE.run(ctx, evaluation)
@@ -162,11 +144,12 @@ class Pipeline:
                 decision = dict(decision="retry", **failure)
 
             if decision["decision"] == "exported":
-                freeze(ctx)
+                freeze(ctx, evaluation)
                 exported = shutil.copytree(ctx.frozen, ctx.root / "exported")
                 if digest(exported) != ctx.fingerprint:
                     raise RuntimeError("Export differs from the frozen package")
             elif (not ctx.remaining_retries or (review and review["decision"] == "RESEARCH")
+                  or (ctx.stage == "refinement" and not review and not direct)
                   or (until == "refinement" and ctx.stage == until)):
                 decision["decision"] = "archived"
                 ctx.archived.append(dict(idea=ctx.idea, attempt=ctx.attempt, reason=decision["reason"]))
@@ -178,7 +161,7 @@ class Pipeline:
             if status == "exported":
                 return self.finish(history, status)
             if status == "archived":
-                if not review or (max_tasks and task >= max_tasks):
+                if (not review and not direct) or until or (max_tasks and task >= max_tasks):
                     return self.finish(history, status)
                 task += 1
                 ctx.task_start = len(ctx.history)
@@ -188,15 +171,16 @@ class Pipeline:
             else:
                 ctx.remaining_retries -= 1
                 start = decision["target"]
-                if review:
-                    ctx.feedback = dict(target=start, feedback=decision["feedback"])
+                if review or direct:
+                    ctx.feedback = {k: decision[k] for k in (
+                        "target", "feedback", "criterion_ids"
+                    ) if k in decision}
                 else:
                     ctx.feedback = failure
             ctx.attempt += 1
-            self._restart(start, preserve_jobs=review is None)
+            self._restart(start, preserve_jobs=review is None and not direct)
 
     def _route(self, review, failure):
-        ctx = self.ctx
         finding = review["finding"]
         if review["decision"] == "PASS":
             if failure:
@@ -206,22 +190,25 @@ class Pipeline:
             return dict(decision="retry", target="research", review=review,
                         reason=failure["reason"] if failure else "No reliable attribution",
                         evidence_seq=failure["evidence_seq"] if failure else [])
-        return dict(decision="retry", target=finding["target"], review=review,
+        # Only the validated feedback crosses the audit boundary. Solution workers stay blind.
+        target = finding["target"]
+        scope = {"criterion_ids": finding["criterion_ids"]} if target == "refinement" else {}
+        return dict(decision="retry", target=target, review=review, **scope,
                     reason=failure["reason"] if failure else finding["root_cause"],
-                    evidence_seq=finding["evidence_ids"], feedback=restricted_feedback(ctx, finding))
+                    evidence_seq=finding["evidence_ids"],
+                    feedback=None if target == "solutions" else finding["feedback"])
 
     def _restart(self, target, *, preserve_jobs):
         """Invalidate descendants. The blind solution collection never used the verifier."""
         ctx = self.ctx
         if target == "refinement":
             return
-        ctx.refinement_history.clear()
-        ctx.refinement_probes.clear()
-        ctx.grader = ctx.initial
-        if target == "verifier" and ctx.collection:
-            ctx.candidates = list(ctx.collection)
-        elif target != "solutions" or not preserve_jobs:
-            ctx.reset_submissions()
+        # Targeted verifier repairs start from the effective suite and keep the blind collection.
+        if target != "verifier":
+            ctx.refinement_history.clear()
+            ctx.refinement_probes.clear()
+            if target != "solutions" or not preserve_jobs:
+                ctx.reset_submissions()
         if target in ("research", "planning", "environment"):
             ctx.grader = ctx.initial = None
         if target == "research":

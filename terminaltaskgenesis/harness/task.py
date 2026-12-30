@@ -1,76 +1,66 @@
 """Export exactly the public workspace, chosen solution and separate Harbor verifier."""
 
-import json
 import re
 import shutil
 from hashlib import sha256
 
-from .core import digest, require
+from .core import PASS, digest, require
 
 AGENT_TIMEOUT = 600
 
 
-def freeze(ctx):
-    from ..agents.initial_verifier.criteria import bind_paths
+def freeze(ctx, evaluation):
+    from harbor.models.task.config import TaskConfig
+
+    from ..agents.initial_verifier.runner import precheck
     from ..agents.plan_agent import public_condition
     from ..protocols.schemas import number
 
     # Harbor transfers declared handoff trees. Check the original snapshots, before any rerun.
-    for solution in ctx.valid_solutions:
-        for path, spec in ctx.deliverables.items():
-            entry = solution.artifacts / path
-            present = entry.is_dir() if spec["type"] == "directory" else entry.is_file()
-            require(present and not entry.is_symlink(), "solutions",
-                    f"{solution.name} must submit {path} as a {spec['type']}")
+    eligible = ctx.valid_solutions
+    require(eligible, "solutions", "No replayable passing original for export")
+    for solution in eligible:
+        failure = precheck(solution.artifacts, ctx.deliverables)
+        require(not failure, "solutions", f"{solution.name} failed handoff checks: {failure}")
+    require(evaluation["accepted"], "refinement", "Incomplete evaluation for export")
+    passed = {evaluation["mapping"][row["solution_id"]] for row in evaluation["cases"]
+              if row["actual_label"] == PASS and row["actual"]}
+    reference = next((case for case in eligible if case.name in passed), eligible[0])
     root = ctx.folder / "frozen"
     root.mkdir()
     shutil.copytree(ctx.environment, root / "environment")
     shutil.copytree(ctx.grader.folder, root / "tests")
     (root / "instruction.md").write_text(ctx.instruction)
-    artifacts = json.dumps(["/app/" + path for path in ctx.artifacts], ensure_ascii=False)
     slug = re.sub("[^a-z0-9]+", "-", ctx.topic.lower())[:44].strip("-") or "task"
     slug += "-" + sha256(ctx.instruction.encode()).hexdigest()[:10]
-    meta = ctx.plan["task_instruction"].get("metadata", {})
-    (root / "task.toml").write_text(f"""schema_version = "1.0"
-artifacts = {artifacts}
-
-[task]
-name = "terminaltaskgenesis/{slug}"
-version = "1.0.0"
-description = {json.dumps(ctx.topic, ensure_ascii=False)}
-authors = []
-
-[metadata]
-category = {json.dumps(meta.get("category", ""), ensure_ascii=False)}
-subcategory = {json.dumps(meta.get("subcategory", ""), ensure_ascii=False)}
-tags = {json.dumps(meta.get("tags", []), ensure_ascii=False)}
-
-[agent]
-timeout_sec = {AGENT_TIMEOUT}
-
-[verifier]
-environment_mode = "separate"
-timeout_sec = 90
-
-[environment]
-build_timeout_sec = 420
-cpus = 1
-memory_mb = 1024
-storage_mb = 10240
-gpus = 0
-allow_internet = false
-""")
+    config = TaskConfig.model_validate({
+        "task": {"name": f"terminaltaskgenesis/{slug}", "version": "1.0.0", "description": ctx.topic},
+        "metadata": ctx.plan["task_instruction"].get("metadata", {}),
+        "artifacts": ["/app/" + path for path in ctx.artifacts],
+        "agent": {"timeout_sec": AGENT_TIMEOUT},
+        "verifier": {"environment_mode": "separate", "timeout_sec": 90},
+        "environment": {
+            "build_timeout_sec": 420, "cpus": 1, "memory_mb": 1024,
+            "storage_mb": 10240, "gpus": 0, "network_mode": "no-network",
+        },
+    })
+    (root / "task.toml").write_text(config.model_dump_toml())
     solution = root / "solution"
     solution.mkdir()
     script = solution / "solve.sh"
-    script.write_text('#!/bin/sh\nset -eu\ncd "${APP_DIR:-/app}"\n' + ctx.valid_solutions[0].script + "\n")
+    script.write_text('#!/bin/sh\nset -eu\ncd "${APP_DIR:-/app}"\n' + reference.script + "\n")
     script.chmod(0o755)
     sources = ctx.idea["materials"]
+    idea = ctx.idea["task_idea"]
     lines = [
         "# " + ctx.topic, "", "## Task Metadata", "",
         f"Package `terminaltaskgenesis/{slug}` · [Instruction](instruction.md) · [Configuration](task.toml)",
         "", "## Change Log", "", "1.0.0 — Initial generated task.",
-        "", "## Difficulty explanation", "", ctx.idea["task_idea"],
+        "", "## Difficulty explanation", "",
+        f"Problem: {idea['problem']}",
+        f"Initial state: {idea['initial_state']}",
+        f"Operation: {idea['operation']}",
+        f"Outcome: {idea['outcome']}",
         "", "## Solution explanation", "",
         "The [reference script](solution/solve.sh) starts from the public workspace "
         "and produces the declared artifacts.",
@@ -81,27 +71,33 @@ allow_internet = false
     for key, item in sources.items():
         lines.append(f"- {key} · {item['fact']} ({item['url']})")
     files = ctx.grader.files
-    definitions = "checks and shared helpers" if files["helpers"].strip() else "checks"
     lines.extend([
         "", "## Verification explanation", "",
-        f"RewardKit runs the [final {definitions}](tests/criteria/checks.py) on the submitted artifacts "
+        "The [runner](tests/runner.py) first checks the original submission for all required "
+        "files and directories, then validates any declared file schemas. A failed precheck "
+        "scores zero and skips the success criteria.",
+        "RewardKit runs the [final checks](tests/criteria/checks.py) on the submitted artifacts "
         "and starting files. Under [all-pass scoring](tests/criteria/reward.toml), the score is 1 "
         "if every check passes and 0 if any check fails.",
     ])
+    if "invocation" in ctx.plan["task_instruction"] and any(c["cases"] for c in files["checks"].values()):
+        lines.append("The harness compiled each test from the [public invocation](instruction.md#invocation). "
+                     "Output paths in each case map back to the public runtime file keys.")
     if any(number(rule.get("reference")) for rule in ctx.criteria.values()):
         lines.append("The [runner](tests/runner.py) compares finite measurements against the "
                      "[inclusive bounds](tests/limits.json) from the instruction.")
-    if files["fixtures"]:
+    if any(item["cases"] for item in files["checks"].values()):
+        lines.append("The runner executes each [declared case](tests/cases.json) once per check in a clean Worker.")
+    if any(item["fixtures"] for item in files["checks"].values()):
         lines.append("Private test inputs are in [tests/fixtures/](tests/fixtures/).")
-    executable = bind_paths(ctx.grader.files["checks"], ctx.plan["task_instruction"])
     for key, rule in ctx.criteria.items():
-        lines.extend(["", f"### `{key}`", "", public_condition(rule, ctx.plan["task_instruction"]), ""])
-        check = executable[key]
+        lines.extend(["", f"### `{key}`", "", public_condition(rule), ""])
+        check = files["checks"][key]["check"]
         if check["type"] == "builtin":
             source = f"rk.{check['function']}(name={key!r}, **{check['args']!r})"
         else:
             result = "a measurement" if number(rule.get("reference")) else "a boolean"
-            lines.extend([f"The custom check runs on a fresh copy of `workspace` and returns {result}.", ""])
+            lines.extend([f"The custom check reads its own results and returns {result}.", ""])
             source = check["source"]
         # Embedded scripts can contain Markdown fences of their own.
         fence = "`" * max(3, 1 + max(map(len, re.findall(r"`+", source)), default=0))
@@ -119,4 +115,4 @@ allow_internet = false
     (root / "README.md").write_text("\n".join(lines) + "\n")
     ctx.frozen = root
     ctx.fingerprint = digest(root)
-    ctx.event("freeze", reference=ctx.valid_solutions[0].name, files=ctx.fingerprint)
+    ctx.event("freeze", reference=reference.name, verifier_passed=reference.name in passed, files=ctx.fingerprint)

@@ -1,9 +1,10 @@
-"""Three independent judges for every submission, with criterion-local evidence."""
+"""Three independent judges for submissions that pass the public handoff checks."""
 
 from pathlib import Path
 
 from ...harness.core import FAIL, PASS, UNKNOWN, require, save
 from ...protocols.schemas import validate
+from ..initial_verifier.runner import precheck
 from .evidence import artifact_inventory, experiment, replay
 from .generation import parallel, public
 from .prompts import SOLUTION_JUDGE
@@ -48,13 +49,19 @@ def aggregate(judge_results, rules):
 def evaluate(ctx, cases, image=None):
     """Flatten all panels into one pool. No worker waits for another worker."""
     image = image or ctx.image
-    seats = [(case.name, dict(judge_id=i), (ctx, case, image, i)) for case in cases for i in (1, 2, 3)]
+    ready = []
+    for case in cases:
+        case.precheck = precheck(case.artifacts, ctx.deliverables)
+        if not case.precheck:
+            ready.append(case)
+    seats = [(case.name, dict(judge_id=i), (ctx, case, image, i)) for case in ready for i in (1, 2, 3)]
     panels = parallel(ctx, "solution_judge", seats, review)
-    for i, case in enumerate(cases):
+    for i, case in enumerate(ready):
         case.judge_results = panels[3 * i:3 * i + 3]
         case.expected = aggregate(case.judge_results, ctx.rules)
+    for case in cases:
         evidence = case.evidence()
         save(case.artifacts.parent / "submission.json", evidence)
         ctx.event("submission", solution_id=case.name, role=case.role, label=case.status,
                   criterion_labels=case.expected, evidence_path=evidence["evidence_path"],
-                  discarded=case.status == UNKNOWN)
+                  discarded=case.status == UNKNOWN, **(dict(precheck=case.precheck) if case.precheck else {}))

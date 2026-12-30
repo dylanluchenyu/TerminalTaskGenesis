@@ -1,0 +1,4 @@
+row_id,imsi,pseudonym,line_number,plan
+r1,1001,alpha,2001,A
+r2,1002,,2002,B
+r3,,only-pseudonym,,C

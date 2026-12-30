@@ -3,9 +3,11 @@
 import json
 import random
 
-from ...harness.core import Problem, nonempty, require, save
-from ...protocols.schemas import InvalidResponse
+from ...harness.core import Problem, require, save
+from ...protocols.schemas import InvalidResponse, Validator, validate
+from .lit_review import dedup_material_bank
 from .prompts import SELECT
+from .schema import PROPOSAL, TASK_IDEA
 from . import dedup_ideas
 
 
@@ -17,21 +19,17 @@ def literal_quote(text, quote):
 def read_proposal(path):
     """Reuse a recorded Research handoff with its original source excerpts."""
     idea = json.loads(path.read_text(encoding="utf-8"))
+    validate(PROPOSAL, idea)
     bank = json.loads(path.with_name("research.json").read_text(encoding="utf-8"))
-    materials = idea.get("materials") if isinstance(idea, dict) else None
-    if not (isinstance(materials, dict) and materials and set(idea) == {"materials", "task_idea"}
-            and nonempty(idea["task_idea"])):
-        raise ValueError("Expected a Research proposal with a task idea and cited materials")
     sources = {m["id"]: m for m in bank["sources"]}
-    sites = set()
-    for key, item in materials.items():
+    cited = []
+    for key, item in idea["materials"].items():
         source = sources.get(key)
-        if not (source and isinstance(item, dict) and set(item) == {"url", "quote", "fact"}
-                and item["url"] == source["url"] and nonempty(item["fact"])
-                and nonempty(item["quote"])
+        if not (source and item["url"] == source["url"]
                 and literal_quote(source["text"], item["quote"])):
             raise ValueError(f"Unverified material {key} in the saved proposal")
-        sites.add(source["site"])
+        cited.append(source)
+    sites = {s["site"] for s in dedup_material_bank(cited)}
     if sites != {"local"} and len(sites) < 2:
         raise ValueError("Expected citations from two sites")
     return idea
@@ -64,16 +62,17 @@ def proposal(raw, available, local):
         selected[key] = dict(url=source["url"], quote=quote, fact=item["fact"])
     require(local or len({available[k]["site"] for k in selected}) >= 2,
             "research", "Insufficient independent source material")
-    return dict(materials=selected, task_idea=dedup_ideas.concatenate_idea(raw))
+    return dict(task_idea=raw["task_idea"], materials=selected)
 
 
 def remember_ideas(ctx, ideas):
     """Retain identifiable candidates even when a citation fails schema validation."""
     if not isinstance(ideas, list):
         return
+    validator = Validator(TASK_IDEA)
     for raw in ideas:
-        if isinstance(raw, dict) and all(nonempty(raw.get(k)) for k in ("problem", "initial_state", "operation", "outcome")):
-            ctx.idea_history.append(dedup_ideas.concatenate_idea(raw))
+        if isinstance(raw, dict) and validator.is_valid(raw.get("task_idea")):
+            ctx.idea_history.append(raw["task_idea"])
 
 
 def idea_generation(ctx, material_bank):
@@ -85,10 +84,9 @@ def idea_generation(ctx, material_bank):
             "Need two independent web sites. Expand retrieval beyond the current site.")
     existing = list(ctx.idea_history)
     for record in ctx.archived:
-        idea = record["idea"]
-        text = idea.get("task_idea") if isinstance(idea, dict) else idea
-        if text and text not in existing:
-            existing.append(text)
+        idea = record["idea"].get("task_idea")
+        if idea and idea not in existing:
+            existing.append(idea)
     ctx.event("grounding", ids=list(available), previous=len(existing), requested=cfg.ideas_n)
     try:
         reply = ctx.ask(
@@ -121,8 +119,8 @@ def idea_generation(ctx, material_bank):
         return sum(available[k]["score"] for k in ids) / len(ids)
 
     ranked = sorted(candidates, key=strength, reverse=True)
-    texts = [candidates[i]["task_idea"] for i in ranked]
-    keep, matrix, threshold = dedup_ideas.deduplicate(ctx, existing, texts)
+    ranked_ideas = [candidates[i]["task_idea"] for i in ranked]
+    keep, matrix, threshold = dedup_ideas.deduplicate(ctx, existing, ranked_ideas)
     retained = [ranked[i] for i in keep]
     records.update(order=ranked, similarity=matrix, threshold=threshold, retained=retained,
                    selected=retained[0] if retained else None)

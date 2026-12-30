@@ -1,0 +1,13 @@
+[
+  {"run_id":"run-1","row_id":"r1-a","name":"alpha","value":3},
+  {"run_id":"run-1","row_id":"r1-b","name":"beta","value":2},
+  {"run_id":"run-1","row_id":"r1-c","name":"gamma","value":1},
+  {"run_id":"run-2","row_id":"r2-a","name":"alpha","value":4},
+  {"run_id":"run-2","row_id":"r2-b","name":"beta","value":1},
+  {"run_id":"run-3","row_id":"r3-a","name":"warmup","value":5},
+  {"run_id":"run-3","row_id":"r3-b","name":"capacity","value":7},
+  {"run_id":"run-3","row_id":"r3-c","name":"logging","value":2},
+  {"run_id":"run-3","row_id":"r3-d","name":"safety","value":9},
+  {"run_id":"run-4","row_id":"r4-a","name":"input","value":6},
+  {"run_id":"run-4","row_id":"r4-b","name":"guard","value":1}
+]

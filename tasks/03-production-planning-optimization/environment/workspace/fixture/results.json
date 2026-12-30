@@ -1,0 +1,6 @@
+[
+  {"run_id":"run-1","status":"infeasible","diagnosis":{"code":"limit","required_row_ids":["r1-a","r1-b"]}},
+  {"run_id":"run-2","status":"feasible","diagnosis":{"code":"ok","required_row_ids":[]}},
+  {"run_id":"run-3","status":"infeasible","diagnosis":{"code":"constraint","required_row_ids":["r3-b","r3-d"]}},
+  {"run_id":"run-4","status":"infeasible","diagnosis":{"code":"constraint","required_row_ids":["r4-missing"]}}
+]

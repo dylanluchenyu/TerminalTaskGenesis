@@ -1,0 +1,109 @@
+{
+  "deliverables": {
+    "drift_report.py": {
+      "type": "file"
+    }
+  },
+  "runtime_schemas": {
+    "reference.jsonl": null,
+    "current.jsonl": null,
+    "config.json": null,
+    "drift_report.py": null,
+    "report.json": {
+      "type": "object",
+      "description": "Deterministic per-topic embedding drift report.",
+      "properties": {
+        "reference_window": {
+          "type": "integer",
+          "description": "Configured number of distinct reference snapshots requested.",
+          "minimum": 1
+        },
+        "alert_threshold": {
+          "type": "number",
+          "description": "Configured non-negative threshold used for each topic decision.",
+          "minimum": 0
+        },
+        "selected_reference_snapshots": {
+          "type": "array",
+          "description": "Distinct reference snapshot values actually selected, in ascending numeric order.",
+          "items": {
+            "type": "integer",
+            "description": "Selected non-negative snapshot value.",
+            "minimum": 0
+          },
+          "minItems": 1
+        },
+        "topics": {
+          "type": "array",
+          "description": "One result for each topic in sorted order.",
+          "items": {
+            "type": "object",
+            "description": "Per-topic comparison result.",
+            "properties": {
+              "topic": {
+                "type": "string",
+                "description": "Exact topic label."
+              },
+              "reference_count": {
+                "type": "integer",
+                "description": "Number of filtered reference embeddings for this topic.",
+                "minimum": 0
+              },
+              "current_count": {
+                "type": "integer",
+                "description": "Number of current embeddings for this topic.",
+                "minimum": 0
+              },
+              "mmd_squared": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "Gaussian-kernel MMD squared, or JSON null when either side has zero records.",
+                "minimum": 0
+              },
+              "threshold_breached": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Whether mmd_squared is at least alert_threshold; JSON null for insufficient_data topics.",
+                "enum": [
+                  true,
+                  false,
+                  null
+                ]
+              },
+              "status": {
+                "type": "string",
+                "description": "Decision status.",
+                "enum": [
+                  "drift",
+                  "stable",
+                  "insufficient_data"
+                ]
+              }
+            },
+            "required": [
+              "topic",
+              "reference_count",
+              "current_count",
+              "mmd_squared",
+              "threshold_breached",
+              "status"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "reference_window",
+        "alert_threshold",
+        "selected_reference_snapshots",
+        "topics"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

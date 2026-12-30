@@ -14,27 +14,23 @@
         "deliverables": {
           "counts.json": {
             "type": "file",
-            "description": "Word frequencies for the supplied file."
-          }
-        },
-        "runtime_outputs": {},
-        "success_criteria": {
-          "keys": {
-            "text": "Write one JSON object with exactly the distinct input words as keys, in any order.",
+            "description": "Word frequencies for the supplied file.",
             "output_schema": {
               "type": "object",
               "description": "Frequencies indexed by input word.",
               "properties": {},
               "required": [],
-              "additionalProperties": {"type": "integer", "description": "Occurrences of this word."}
-            },
-            "artifact": "counts.json",
-            "operator": "eq"
+              "additionalProperties": {"type": "integer", "description": "Occurrences of this word.", "minimum": 1}
+            }
+          }
+        },
+        "runtime_outputs": {},
+        "success_criteria": {
+          "keys": {
+            "text": "Write one JSON object with exactly the distinct input words as keys, in any order."
           },
           "counts": {
-            "text": "Every input word must have its positive integer frequency as its value.",
-            "artifact": "counts.json",
-            "operator": "eq"
+            "text": "Each value must equal the number of occurrences of its key in the input."
           }
         }
       }
@@ -72,19 +68,58 @@
           }
         },
         "input": {"$ref": "#/$defs/text"},
-        "deliverables": {"$ref": "#/$defs/paths", "minProperties": 1},
+        "deliverables": {
+          "type": "object", "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/path"},
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "object", "required": ["type", "description"], "additionalProperties": false,
+                "properties": {
+                  "type": {"enum": ["file"]},
+                  "description": {"$ref": "#/$defs/text"},
+                  "output_schema": {"$ref": "#/$defs/outputSchema"}
+                }
+              },
+              {
+                "type": "object", "required": ["type", "description"], "additionalProperties": false,
+                "properties": {"type": {"enum": ["directory"]}, "description": {"$ref": "#/$defs/text"}}
+              }
+            ]
+          }
+        },
         "runtime_outputs": {
           "type": "object",
           "propertyNames": {"$ref": "#/$defs/path"},
           "additionalProperties": {
-            "type": "object", "required": ["type", "description", "producer"],
-            "additionalProperties": false,
-            "properties": {
-              "type": {"enum": ["file", "directory"]},
-              "description": {"$ref": "#/$defs/text"},
-              "producer": {"$ref": "#/$defs/path"},
-              "when": {"$ref": "#/$defs/text"}
-            }
+            "anyOf": [
+              {
+                "type": "object", "required": ["type", "description", "producer"], "additionalProperties": false,
+                "properties": {
+                  "type": {"enum": ["file"]},
+                  "description": {"$ref": "#/$defs/text"},
+                  "producer": {"$ref": "#/$defs/path"},
+                  "when": {"$ref": "#/$defs/text"},
+                  "output_schema": {"$ref": "#/$defs/outputSchema"}
+                }
+              },
+              {
+                "type": "object", "required": ["type", "description", "producer"], "additionalProperties": false,
+                "properties": {
+                  "type": {"enum": ["directory"]},
+                  "description": {"$ref": "#/$defs/text"},
+                  "producer": {"$ref": "#/$defs/path"},
+                  "when": {"$ref": "#/$defs/text"}
+                }
+              }
+            ]
+          }
+        },
+        "invocation": {
+          "type": "object", "required": ["argv"], "additionalProperties": false,
+          "properties": {
+            "argv": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/argument"}},
+            "stdin": {"type": "boolean"}
           }
         },
         "constraints": {"$ref": "#/$defs/text"},
@@ -95,43 +130,27 @@
             "anyOf": [
               {
                 "type": "object", "additionalProperties": false,
-                "required": ["text", "artifact", "operator"],
+                "required": ["text"],
+                "properties": {"text": {"$ref": "#/$defs/text"}}
+              },
+              {
+                "type": "object", "additionalProperties": false,
+                "required": ["text", "operator", "reference"],
                 "properties": {
-                  "operator": {"enum": ["eq"]},
-                  "reference": {"anyOf": [{"type": "number"}, {"$ref": "#/$defs/text"}]},
-                  "artifact": {"$ref": "#/$defs/path"},
-                  "output_schema": {"$ref": "#/$defs/outputSchema"},
                   "text": {"$ref": "#/$defs/text"},
-                  "phase": {"enum": ["handoff", "runtime"]},
-                  "baseline": {"$ref": "#/$defs/path"}
+                  "operator": {"enum": ["eq", "le", "ge"]},
+                  "reference": {"type": "number"}
                 }
               },
               {
                 "type": "object", "additionalProperties": false,
-                "required": ["text", "artifact", "operator", "reference"],
+                "required": ["text", "operator", "reference", "tolerance", "justification"],
                 "properties": {
-                  "reference": {"type": "number"},
-                  "operator": {"enum": ["le", "ge"]},
-                  "artifact": {"$ref": "#/$defs/path"},
-                  "output_schema": {"$ref": "#/$defs/outputSchema"},
                   "text": {"$ref": "#/$defs/text"},
-                  "phase": {"enum": ["handoff", "runtime"]},
-                  "baseline": {"$ref": "#/$defs/path"}
-                }
-              },
-              {
-                "type": "object", "additionalProperties": false,
-                "required": ["text", "artifact", "operator", "reference", "tolerance", "justification"],
-                "properties": {
-                  "tolerance": {"type": "number", "minimum": 0},
-                  "justification": {"$ref": "#/$defs/text"},
                   "operator": {"enum": ["eq", "le", "ge"]},
                   "reference": {"type": "number"},
-                  "artifact": {"$ref": "#/$defs/path"},
-                  "output_schema": {"$ref": "#/$defs/outputSchema"},
-                  "text": {"$ref": "#/$defs/text"},
-                  "phase": {"enum": ["handoff", "runtime"]},
-                  "baseline": {"$ref": "#/$defs/path"}
+                  "tolerance": {"type": "number", "minimum": 0},
+                  "justification": {"$ref": "#/$defs/text"}
                 }
               }
             ]
@@ -150,47 +169,121 @@
     }
   },
   "$defs": {
-    "outputSchema": {
+    "argument": {
       "anyOf": [
+        {"$ref": "#/$defs/token"},
         {
-          "type": "object", "required": ["type", "description"], "additionalProperties": false,
+          "type": "object", "required": ["deliverable"], "additionalProperties": false,
+          "properties": {"deliverable": {"$ref": "#/$defs/path"}}
+        },
+        {
+          "type": "object", "required": ["input_file"], "additionalProperties": false,
           "properties": {
-            "type": {"enum": ["string", "integer", "number", "boolean", "null"]},
-            "description": {"$ref": "#/$defs/text"}
+            "input_file": {"$ref": "#/$defs/path"},
+            "variable": {"type": "boolean"}, "replaceable": {"type": "boolean"}
           }
         },
         {
-          "type": "object", "required": ["type", "description", "items"], "additionalProperties": false,
+          "type": "object", "required": ["input_dir"], "additionalProperties": false,
           "properties": {
-            "type": {"enum": ["array"]},
+            "input_dir": {"$ref": "#/$defs/path"},
+            "variable": {"type": "boolean"}, "replaceable": {"type": "boolean"}
+          }
+        },
+        {
+          "type": "object", "required": ["output_file"], "additionalProperties": false,
+          "properties": {"output_file": {"$ref": "#/$defs/path"}, "variable": {"type": "boolean"}}
+        },
+        {
+          "type": "object", "required": ["output_dir"], "additionalProperties": false,
+          "properties": {"output_dir": {"$ref": "#/$defs/path"}, "variable": {"type": "boolean"}}
+        },
+        {
+          "type": "object", "required": ["parameter", "default"], "additionalProperties": false,
+          "properties": {
+            "parameter": {"$ref": "#/$defs/text"},
+            "default": {"$ref": "#/$defs/token"},
+            "choices": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/token"}}
+          }
+        }
+      ]
+    },
+    "token": {"type": "string", "not": {"pattern": "\\u0000"}},
+    "jsonValue": {
+      "anyOf": [
+        {"type": "string"}, {"type": "number"}, {"type": "boolean"}, {"type": "null"},
+        {"type": "array", "items": {"$ref": "#/$defs/jsonValue"}},
+        {"type": "object", "additionalProperties": {"$ref": "#/$defs/jsonValue"}}
+      ]
+    },
+    "enumValues": {
+      "type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/jsonValue"}
+    },
+    "outputSchema": {
+      "anyOf": [
+        {
+          "type": "object", "required": ["type"], "additionalProperties": false,
+          "properties": {
+            "type": {"anyOf": [
+              {"enum": ["string", "boolean", "null"]},
+              {"type": "array", "minItems": 2, "maxItems": 2,
+               "items": {"enum": ["string", "boolean", "null"]},
+               "contains": {"const": "null"}, "maxContains": 1}
+            ]},
             "description": {"$ref": "#/$defs/text"},
-            "items": {"$ref": "#/$defs/outputSchema"}
+            "enum": {"$ref": "#/$defs/enumValues"}
+          }
+        },
+        {
+          "type": "object", "required": ["type"], "additionalProperties": false,
+          "properties": {
+            "type": {"anyOf": [
+              {"enum": ["integer", "number"]},
+              {"type": "array", "minItems": 2, "maxItems": 2,
+               "items": {"enum": ["integer", "number", "null"]},
+               "contains": {"const": "null"}, "maxContains": 1}
+            ]},
+            "description": {"$ref": "#/$defs/text"},
+            "enum": {"$ref": "#/$defs/enumValues"},
+            "minimum": {"type": "number"},
+            "maximum": {"type": "number"}
+          }
+        },
+        {
+          "type": "object", "required": ["type", "items"], "additionalProperties": false,
+          "properties": {
+            "type": {"anyOf": [
+              {"enum": ["array"]},
+              {"type": "array", "minItems": 2, "maxItems": 2,
+               "items": {"enum": ["array", "null"]},
+               "contains": {"const": "null"}, "maxContains": 1}
+            ]},
+            "description": {"$ref": "#/$defs/text"},
+            "enum": {"$ref": "#/$defs/enumValues"},
+            "items": {"$ref": "#/$defs/outputSchema"},
+            "minItems": {"type": "integer", "minimum": 0},
+            "maxItems": {"type": "integer", "minimum": 0}
           }
         },
         {
           "type": "object",
-          "required": ["type", "description", "properties", "required", "additionalProperties"],
+          "required": ["type", "properties", "required", "additionalProperties"],
           "additionalProperties": false,
           "properties": {
-            "type": {"enum": ["object"]},
+            "type": {"anyOf": [
+              {"enum": ["object"]},
+              {"type": "array", "minItems": 2, "maxItems": 2,
+               "items": {"enum": ["object", "null"]},
+               "contains": {"const": "null"}, "maxContains": 1}
+            ]},
             "description": {"$ref": "#/$defs/text"},
+            "enum": {"$ref": "#/$defs/enumValues"},
             "properties": {"type": "object", "additionalProperties": {"$ref": "#/$defs/outputSchema"}},
             "required": {"type": "array", "items": {"type": "string"}},
             "additionalProperties": {"anyOf": [{"type": "boolean"}, {"$ref": "#/$defs/outputSchema"}]}
           }
         }
       ]
-    },
-    "paths": {
-      "type": "object",
-      "propertyNames": {"$ref": "#/$defs/path"},
-      "additionalProperties": {
-        "type": "object", "required": ["type", "description"], "additionalProperties": false,
-        "properties": {
-          "type": {"enum": ["file", "directory"]},
-          "description": {"$ref": "#/$defs/text"}
-        }
-      }
     },
     "text": {"type": "string", "pattern": "\\S"},
     "path": {"type": "string", "pattern": "^[^/\\u0000]+(?:/[^/\\u0000]+)*$", "not": {"pattern": "(^|/)\\.{1,2}(/|$)"}},

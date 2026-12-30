@@ -1,31 +1,41 @@
 """Review the active handoff and its recorded history without executing any task code."""
 
-from ...harness.core import FAIL, PASS, STAGES, UNKNOWN, Run, save, verdict
+from ...harness.core import FAIL, PASS, STAGES, Run, save
 from .prompts import REVIEW
 
 
 def accepted(ctx, evaluation):
-    """Require a full score matrix for the active labels, including any corrected labels."""
-    if not evaluation or evaluation["status"] != "matched" or evaluation["errors"]:
+    """Run once on the final active matrix. Disagreement is an observation, not a gate."""
+    from ..evaluation_refinement.evaluation import complete_labels, overall
+
+    if not evaluation["complete"] or not ctx.valid_solutions or not any(c.status == FAIL for c in ctx.candidates):
         return False
-    rows = evaluation["cases"]
-    if not ctx.valid_solutions or not any(c.status == FAIL for c in ctx.candidates):
-        return False
-    mapping = next((e["mapping"] for e in reversed(ctx.history[ctx.task_start:])
-                    if e["action"] == "solution_map"), {})
-    labels = {c.name: c.expected for c in ctx.candidates}
-    return (len(rows) == len(labels) and all(
-        row["match"] and row["label"] == row["actual_label"] == verdict(row["expected"])
-        and row["expected"].keys() == ctx.criteria.keys() == row["actual"].keys()
-        and all(s == UNKNOWN or (s in (PASS, FAIL) and (s == PASS) == row["actual"][key])
-                for key, s in row["expected"].items())
-        for row in rows
-    ) and {mapping.get(r["solution_id"]): r["expected"] for r in rows} == labels)
+    cases = {case.name: case for case in ctx.candidates}
+    mapping, rows = evaluation["mapping"], evaluation["cases"]
+
+    def complete(row):
+        case = cases[mapping[row["solution_id"]]]
+        if (not complete_labels(case, ctx.criteria) or row["expected"] != case.expected
+                or row["label"] != case.status or row.get("precheck") != case.precheck):
+            return False
+        if case.precheck:
+            return row.get("actual") == {} and row["actual_label"] == FAIL
+        return (row["actual_label"] in (PASS, FAIL) and isinstance(row.get("actual"), dict)
+                and row["actual_label"] == overall(row["actual"], ctx.criteria))
+
+    return (
+        ctx.grader.files["checks"].keys() == ctx.criteria.keys()
+        and len(rows) == len(mapping) == len(cases) == len(ctx.candidates)
+        and mapping.keys() == {row["solution_id"] for row in rows}
+        and set(mapping.values()) == cases.keys()
+        and all(complete(row) for row in rows)
+    )
 
 
 def records(events):
     """Index every event by seq. Retain observations once and link to the full run log."""
     trajectory, versions, outputs, inputs = [], {}, {}, {}
+    probes = {}
     for event in events:
         action = event["action"]
         if action in ("request", "response", "command", "result", "step", "replay", "finding"):
@@ -41,6 +51,14 @@ def records(events):
                 "at", "source_log", "rewardkit", "errors_before", "errors_after", "replay_dir",
                 "replay",
             )}
+            if action == "experiment":
+                # As with command events, seq links to the original scripts in trajectory.jsonl.
+                # Keep both observed outputs here, once per experiment.
+                row.pop("script")
+                row.pop("reference_script", None)
+                probes[row["scope"], row["id"]] = row["seq"]
+            elif action == "judge_result":
+                row["experiment_events"] = [probes[row["scope"], e["id"]] for e in row.pop("experiments")]
             if "finding_id" in row:
                 row.pop("finding", None)
             if action in ("rescore", "compare", "refinement_failed") and "errors" in row:
@@ -107,12 +125,9 @@ class TrajectoryJudge:
         failure = next((e for e in reversed(events) if e["attempt"] == ctx.attempt
                         and e["action"] == "failure"), None)
         last = failure["stage"] if failure else "refinement"
-        passed = failure is None and accepted(ctx, evaluation)
-        if not passed and not failure:
-            ctx.stage = last
-            ctx.event("failure", target=last, reason="Incomplete or inconsistent final evaluation")
-            failure = ctx.history[-1]
-            events.append(failure)
+        passed = failure is None and evaluation is not None and evaluation["accepted"]
+        if not passed and failure is None:
+            raise ValueError("Review requires a completed evaluation or a recorded blocking failure")
         reached = list(STAGES[:STAGES.index(last) + 1])
         plan = ctx.proposed_plan if last == "planning" else ctx.plan
         trajectory, versions = records(events)

@@ -11,7 +11,10 @@
       "type": "object", "propertyNames": {"$ref": "#/$defs/path"},
       "additionalProperties": {"type": "string"}
     },
-    "directories": {"type": "array", "items": {"$ref": "#/$defs/path"}},
+    "directories": {
+      "type": "array", "items": {"$ref": "#/$defs/path"},
+      "description": "Additional empty subdirectories under scope.directories"
+    },
     "smoke": {"type": "string", "pattern": "\\S", "not": {"pattern": "\\u0000"}}
   },
   "$defs": {

@@ -1,19 +1,22 @@
 """Compile public criteria into an isolated Harbor RewardKit verifier."""
 
 import ast
+import builtins
+import json
+import symtable
 import shutil
 import subprocess
 from decimal import Decimal
 from pathlib import Path
 
 from ...harness import runtime
-from ...harness.core import InfrastructureError, Problem, Suite, require, save, write_files
-from ...protocols.schemas import number, obj, validate, validate_response
+from ...harness.core import InfrastructureError, Problem, Suite, save, write_files
+from ...protocols.schemas import InvalidResponse, number, obj, validate
 from ..env_agent import dockerfile
-from ..plan_agent import accepts_number, numeric_limits, output_bindings
-from .criteria import bind_paths, validate_check
+from ..plan_agent import accepts_number, numeric_limits
+from .criteria import validate_cases
 from .prompts import REPAIR, WRITE
-from .schema import repair_schema, verifier_fields
+from .schema import verifier_fields
 
 
 def staging_script(artifacts):
@@ -52,123 +55,155 @@ trap 'rm -rf "$work"' EXIT
 cd /
 mv /app "$work/handoff"
 trap 'mv "$work/handoff" /app && rm -rf "$work"' EXIT
-"$python" -I "$bundle/runner.py" "$work/base"
+"$python" -I "$bundle/runner.py" "$work/base" "$work/handoff"
 """
     )
 
 
 class _FragmentErrors(SyntaxError):
-    """Syntax errors attributable to model-written fragments, in source coordinates."""
+    """Only criterion-local diagnostics can authorize a repair."""
 
     def __init__(self, errors):
         self.errors = errors
-        super().__init__("; ".join(
-            f"{e['rule'] or 'helpers'} line {e['lineno']}: {e['message']}" for e in errors
-        ))
+        super().__init__("; ".join(f"{e['rule']}: {e['message']}" for e in errors))
 
 
-def _diagnostic(exc, source, rule=None, prefix=0):
-    return dict(
-        field="helpers" if rule is None else "checks", rule=rule, source=source,
-        error_type=type(exc).__name__, message=exc.msg,
-        lineno=exc.lineno - prefix if exc.lineno else None, offset=exc.offset,
-    )
+def _predicate(fn, source, filename, entry):
+    """Compile without evaluating generated code. Python resolves local and closure names."""
+    module = ast.parse(f"def {fn}(results): pass")
+    definition = module.body[0]
+    definition.body = ast.parse(source, filename=filename).body
+    if not definition.body:
+        raise SyntaxError("Expected a Python predicate", (filename, 1, 1, source))
+    compile(module, filename, "exec")
+    code = ast.unparse(module)
+    symbols = symtable.symtable(code, filename, "exec")
+    available = {"json", "Decimal", "Path", "INPUTS", "handoff", "fixture"} | set(vars(builtins))
+
+    def check_names(table):
+        for symbol in table.get_symbols():
+            name = symbol.get_name()
+            if symbol.is_global() and (symbol.is_assigned() or name not in available):
+                line = next((n for n in ast.walk(definition) if isinstance(n, ast.Name) and n.id == name), None)
+                raise SyntaxError(f"Undefined or nonlocal checker name {name!r}",
+                                  (filename, getattr(line, "lineno", 1), 1, source))
+        for child in table.get_children():
+            check_names(child)
+
+    check_names(symbols.get_children()[0])
+    # Validate literal references. Dynamic indexing remains subject to the runtime mappings.
+    for node in ast.walk(definition):
+        if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+                and node.value.id == "results" and isinstance(node.slice, ast.Constant)
+                and node.slice.value not in entry["cases"]):
+            raise SyntaxError(f"Unknown case {node.slice.value!r}", (filename, node.lineno, 1, source))
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "fixture"
+                and node.args and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value not in entry["fixtures"]):
+            raise SyntaxError(f"Unknown fixture {node.args[0].value!r}", (filename, node.lineno, 1, source))
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            modules = [node.module] if isinstance(node, ast.ImportFrom) else [n.name for n in node.names]
+            if any(name and name.partition(".")[0] in {"runner", "rewardkit", "docker", "subprocess", "os"} for name in modules):
+                raise SyntaxError("Declare executions in cases", (filename, node.lineno, 1, source))
+        if isinstance(node, ast.Attribute) and node.attr == "files":
+            raise SyntaxError("Use the case's outputs by logical key", (filename, node.lineno, 1, source))
+    # An early conditional return is a legitimate guard, as are constant returns in local helpers.
+    for stmt in definition.body:
+        if isinstance(stmt, ast.Return):
+            if stmt.value is None or isinstance(stmt.value, ast.Constant):
+                raise SyntaxError("Unconditional constant return", (filename, stmt.lineno, 1, source))
+            break
+        if not isinstance(stmt, (ast.FunctionDef, ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.Expr, ast.Pass)):
+            break
+    else:
+        raise SyntaxError("Expected a returned verdict", (filename, 1, 1, source))
+    return code
 
 
-def criteria_source(checks: dict, helpers: str, limits: dict, task=None) -> str:
-    """Compile each fragment and the complete module without executing generated code."""
-    errors = []
-    try:
-        compile(helpers, "helpers", "exec")
-    except SyntaxError as exc:
-        errors.append(_diagnostic(exc, helpers))
+def criteria_source(checks):
+    """Compile the schema-validated predicates into one RewardKit registration module."""
     blocks = [
         """import json
 from decimal import Decimal
 from pathlib import Path
 import rewardkit as rk
-from runner import INPUTS, FIXTURES, evaluate, output, run
+from runner import INPUTS, evaluate, fixture, handoff
 
 @rk.criterion(shared=True)
-def _ttg_custom(workspace, fn, rule, binding):
-    return evaluate(workspace, fn, rule, binding)
-""",
-        helpers,
+def _ttg_custom(workspace, fn, rule):
+    return evaluate(workspace, fn, rule)
+"""
     ]
-    bindings = output_bindings(task) if task else {}
-    for index, (key, check) in enumerate(checks.items()):
-        try:
-            binding = bindings.get(key)
-            scoped = binding is not None and "output_schema" not in task["success_criteria"][key]
-            validate_check(check, numeric=key in limits, scoped=scoped)
-        except ValueError as exc:
-            raise ValueError(f"{key}: {exc}") from exc
+    errors = []
+    for index, (key, entry) in enumerate(checks.items()):
+        check = entry["check"]
         if check["type"] == "builtin":
             blocks.append(f"rk.{check['function']}(name={key!r}, **{check['args']!r})")
-        else:
+            continue
+        source = check["source"]
+        try:
+            for case_id, case in entry["cases"].items():
+                if "shell" in case:
+                    source = case["shell"]
+                    result = subprocess.run(["/bin/sh", "-n"], input=source, text=True, capture_output=True)
+                    if result.returncode:
+                        raise SyntaxError(f"cases.{case_id}.shell: {result.stderr.strip()}")
             source = check["source"]
             fn = f"_check_{index}"
-            # Indenting raw lines corrupts multiline strings and embedded scripts.
-            filename = f"checks/{key}/source"
-            if check.get("output_scope") == "criterion":
-                # The declaring ID still enforces the complete public schema. Its sibling
-                # observes the same JSON independently, including the required runtime read.
-                binding = (*binding[:2], {})
-            args = "workspace, output" if binding and not binding[1] else "workspace"
-            module = ast.parse(f"def {fn}({args}): pass")
-            try:
-                body = ast.parse(source, filename=filename).body
-                if not body:
-                    raise SyntaxError("Expected a Python statement", (filename, 1, 1, source))
-                module.body[0].body = body
-                # Parsing alone accepts constructs such as 'continue' outside a loop.
-                compile(module, filename, "exec")
-            except SyntaxError as exc:
-                errors.append(_diagnostic(exc, source, key))
-                continue
-            blocks.append(ast.unparse(module))
-            blocks.append(f"rk._ttg_custom({fn}, {key!r}, {binding!r}, name={key!r})")
+            blocks.append(_predicate(fn, source, f"checks/{key}/check/source", entry))
+            blocks.append(f"rk._ttg_custom({fn}, {key!r}, name={key!r})")
+        except SyntaxError as exc:
+            errors.append(dict(field="checks", rule=key, source=source, error_type=type(exc).__name__,
+                               message=exc.msg, lineno=exc.lineno, offset=exc.offset))
     if errors:
         raise _FragmentErrors(errors)
     source = "\n\n".join(blocks) + "\n"
-    try:
-        compile(source, "criteria/checks.py", "exec")
-    except SyntaxError as exc:
-        # A future import may compile alone but fail below the registration preamble.
-        prefix = blocks[0].count("\n") + 2
-        if exc.lineno and prefix < exc.lineno <= prefix + len(helpers.splitlines()):
-            raise _FragmentErrors([_diagnostic(exc, helpers, prefix=prefix)]) from exc
-        raise
+    compile(source, "criteria/checks.py", "exec")
     return source
 
 
 def _repair(ctx, spec, errors, folder, index):
-    """Request replacements for the failing source fragments only."""
     public = dict(task_instruction=ctx.plan["task_instruction"])
     ctx.event("verifier_syntax_retry", index=index)
-    patch = ctx.ask("verifier_repair", REPAIR, **public, previous=spec, errors=errors)
+    previous = dict(checks={e["rule"]: spec["checks"][e["rule"]] for e in errors})
+    patch = ctx.ask("verifier_repair", REPAIR, **public, previous=previous, errors=errors)
     save(folder / f"raw-{index:02d}.json", patch)
-    validate(repair_schema({**public, "errors": errors}), patch)
-    revised = {**spec, **patch, "checks": {**spec["checks"], **patch.get("checks", {})}}
-    validate_response("verifier", revised, public)
-    return revised
+    if patch["checks"].keys() != {error["rule"] for error in errors}:
+        raise Problem("verifier", "Repair must replace exactly the affected criteria")
+    return dict(checks={**spec["checks"], **patch["checks"]})
 
 
-def _checked_source(ctx, spec, task, limits, retry_syntax):
-    """Only syntax errors in Initial Verifier source consume the local retry budget."""
+def _checked_source(ctx, spec, retry_syntax, criterion_ids):
     folder = ctx.folder / "verifier-syntax"
-    if retry_syntax:
-        folder.mkdir()
-        save(folder / "raw-00.json", spec)
+    task = ctx.plan["task_instruction"]
+    defs = {}
+    schema = obj(**verifier_fields({"task_instruction": task}, defs, criterion_ids))
     index = 0
     while True:
         try:
-            checks = bind_paths(spec["checks"], task)
-            source = criteria_source(checks, spec["helpers"], limits, task)
+            validate({**schema, "$defs": defs}, spec)
+            if retry_syntax and index == 0:
+                folder.mkdir()
+                save(folder / "raw-00.json", spec)
+            errors, cases = [], {}
+            for key, entry in spec["checks"].items():
+                try:
+                    cases[key] = validate_cases(entry, task, ctx.workspace)
+                except ValueError as exc:
+                    errors.append(dict(field="checks", rule=key, source=json.dumps(entry), error_type="ValueError",
+                                       message=str(exc), lineno=None, offset=None))
+            if errors:
+                raise _FragmentErrors(errors)
+            source = criteria_source(spec["checks"])
+        except InvalidResponse as exc:
+            field = exc.feedback["field"]
+            rule = field[1] if len(field) > 1 and field[0] == "checks" else None
+            raise CheckerError(ctx.stage, f"Invalid verifier: {exc}", rule, "contract_error") from exc
         except _FragmentErrors as exc:
-            if not retry_syntax:
-                raise Problem(ctx.stage, f"Invalid RewardKit criterion: {exc}") from exc
             errors = exc.errors
+            if not retry_syntax:
+                raise CheckerError(ctx.stage, f"Invalid RewardKit criterion: {exc}",
+                                   errors[0]["rule"], "checker_error") from exc
             path = folder / f"errors-{index:02d}.json"
             save(path, errors)
             ctx.event(
@@ -177,10 +212,8 @@ def _checked_source(ctx, spec, task, limits, retry_syntax):
             )
             if index >= ctx.verifier_syntax_retries:
                 raise Problem("verifier", f"Invalid RewardKit criterion after {index} retries: {exc}") from exc
-        except (SyntaxError, ValueError) as exc:
-            raise Problem(ctx.stage, f"Invalid RewardKit criterion: {exc}") from exc
         else:
-            return spec, source, index
+            return spec, source, index, cases
         index += 1
         spec = _repair(ctx, spec, errors, folder, index)
 
@@ -191,21 +224,15 @@ ENV LITELLM_LOCAL_MODEL_COST_MAP=True
 """
 
 
-def compile_suite(ctx, spec: dict, label: str, *, retry_syntax=False) -> Suite:
+def compile_suite(ctx, spec: dict, label: str, *, retry_syntax=False, criterion_ids=None) -> Suite:
     """One check per public ID. The task defines numeric thresholds, never the model."""
     task = ctx.plan["task_instruction"]
-    defs = {}
-    try:
-        suite = obj(**verifier_fields({"task_instruction": task}, defs, revision=ctx.stage == "refinement"))
-        validate({**suite, "$defs": defs}, spec)
-    except ValueError as exc:
-        raise Problem(ctx.stage, f"Invalid verifier: {exc}") from exc
     limits = {
         key: [str(v) if v is not None else None for v in numeric_limits(rule)]
         for key, rule in ctx.criteria.items()
-        if number(rule.get("reference"))
+        if number(rule.get("reference")) and (criterion_ids is None or key in criterion_ids)
     }
-    spec, source, index = _checked_source(ctx, spec, task, limits, retry_syntax)
+    spec, source, index, cases = _checked_source(ctx, spec, retry_syntax, criterion_ids)
     folder = ctx.folder / label
     write_files(
         folder / "criteria",
@@ -214,8 +241,16 @@ def compile_suite(ctx, spec: dict, label: str, *, retry_syntax=False) -> Suite:
             "reward.toml": '[scoring.checks]\naggregation = "all-pass"\n',
         },
     )
-    write_files(folder / "fixtures", spec["fixtures"])
+    save(folder / "cases.json", cases)
+    for key, entry in spec["checks"].items():
+        if entry["fixtures"]:
+            write_files(folder / "fixtures" / key, entry["fixtures"])
     save(folder / "limits.json", limits)
+    deliverables = {p: {k: item[k] for k in ("type", "output_schema") if k in item}
+                    for p, item in task["deliverables"].items()}
+    runtime_schemas = {p: None for role in ("initial_state", "deliverables") for p in task[role]}
+    runtime_schemas.update({p: item.get("output_schema") for p, item in task["runtime_outputs"].items()})
+    save(folder / "outputs.json", dict(deliverables=deliverables, runtime_schemas=runtime_schemas))
     shutil.copyfile(Path(__file__).with_name("runner.py"), folder / "runner.py")
     try:
         compile((folder / "runner.py").read_bytes(), "runner.py", "exec")
@@ -232,15 +267,16 @@ def compile_suite(ctx, spec: dict, label: str, *, retry_syntax=False) -> Suite:
     packages = [
         pkg
         for name, pkg in (("image_size_equals", "Pillow"), ("xlsx_cell_equals", "openpyxl"))
-        if any(check.get("function") == name for check in spec["checks"].values())
+        if any(item["check"].get("function") == name for item in spec["checks"].values())
     ]
-    if any("output_schema" in rule for rule in ctx.criteria.values()):
+    if any("output_schema" in entry for group in ("deliverables", "runtime_outputs") for entry in task[group].values()):
         packages.append("'jsonschema>=4.18'")
     install = REWARDKIT.format(extras="".join(f" {p}" for p in packages))
     recipe = dockerfile(ctx.workspace, private=True, artifacts=ctx.artifacts, verifier_setup=install)
     recipe += (
         "RUN /bin/sh -n /tests/test.sh && /opt/rewardkit/venv/bin/python -I "
-        "-m py_compile /tests/runner.py /tests/criteria/checks.py\n"
+        "-m py_compile /tests/runner.py /tests/criteria/checks.py && "
+        "/opt/rewardkit/venv/bin/python -I /tests/runner.py --syntax\n"
     )
     (folder / "Dockerfile").write_text(recipe)
     return Suite(spec, runtime.build(ctx, folder, label), folder)
@@ -261,7 +297,7 @@ def boundary_values(rule):
 def check_boundaries(ctx, suite, target):
     """Probe the exact Decimal predicate used by the RewardKit criterion."""
     for key, rule in ctx.criteria.items():
-        if not number(rule.get("reference")):
+        if key not in suite.files["checks"] or not number(rule.get("reference")):
             continue
         empty = ctx.folder / "empty"
         empty.mkdir(exist_ok=True)
@@ -283,23 +319,23 @@ def check_boundaries(ctx, suite, target):
                 exit_code=result.code,
                 target=target,
             )
-            require(
-                result.code == expected,
-                target,
-                f"{key} comparison at {value}: expected exit {expected}, got {result.code}. {result.output}",
-            )
+            if result.code != expected:
+                message = f"{key} comparison at {value}: expected exit {expected}, got {result.code}. {result.output}"
+                raise CheckerError(target, message, key, "checker_error")
 
 
 class CheckerError(Problem):
     """A verifier failed to return a usable score. Preserve its structured attribution."""
 
-    def __init__(self, target, message, rule, kind):
+    def __init__(self, target, message, rule, kind, partial=None, diagnostic=None):
         super().__init__(target, message)
         self.rule = rule
         self.kind = kind
+        self.partial = partial or {}
+        self.diagnostic = diagnostic or {}
 
 
-def grade(ctx, suite, artifact_dir, name, target="verifier", *, observations=None):
+def grade(ctx, suite, artifact_dir, name, target="verifier", *, observations=None, worker_evidence=None):
     try:
         result = runtime.execute(
             ctx, suite.image, "sh /tests/test.sh", name, submission=artifact_dir, grading=True
@@ -310,50 +346,69 @@ def grade(ctx, suite, artifact_dir, name, target="verifier", *, observations=Non
         ctx.event("infrastructure_error", target=target, name=name, reason=str(exc))
         raise InfrastructureError(f"Could not run checks on {name}: {exc}") from exc
     failed = None
+    diagnostic = {}
     kind = "checker_error"
+    results = {}
     try:
         if result.code:
             if isinstance(result.report, dict):
                 failed = result.report.get("failed_rule")
-            raise ValueError(result.output)
+                diagnostic = {k: result.report[k] for k in ("error_type", "lineno", "case_id") if k in result.report}
+                if result.report.get("infrastructure") is True:
+                    ctx.event("infrastructure_error", target=target, name=name, reason=result.output)
+                    raise InfrastructureError(f"Worker setup failed on {name}: {result.output}")
+            raise ValueError(result.output or f"Verifier exited with code {result.code}")
         reward = result.report["reward"]
-        results = {}
+        if "precheck" in result.report:
+            failure = result.report["precheck"]
+            if (not isinstance(failure, dict) or not failure.get("path") or not failure.get("kind")
+                    or reward["score"] != 0 or reward["criteria"] != []):
+                raise ValueError("Inconsistent submission precheck result")
+            ctx.event("grade", name=name, checks={}, rewardkit=reward, precheck=failure)
+            return {}
+        faults = {}
         for row in reward["criteria"]:
             key = row["name"]
-            if row.get("error"):
-                failed = key
-                raise ValueError(f"Criterion error: {key}")
-            if key in results or key not in suite.files["checks"]:
-                failed, kind = key, "contract_error"
-                raise ValueError(f"Unexpected or duplicate criterion result: {key}")
-            if type(row["raw"]) is not bool or row["value"] != row["raw"]:
-                failed = key
-                raise ValueError(f"Invalid criterion result: {key}")
-            results[key] = row["raw"]
+            if key in results or key in faults or key not in suite.files["checks"]:
+                results.pop(key, None)
+                faults[key] = ("contract_error", f"Unexpected or duplicate criterion result: {key}")
+            elif row.get("error"):
+                faults[key] = ("checker_error", f"Criterion error: {key}: {row['error']}")
+            elif type(row.get("raw")) is not bool or row.get("value") != row["raw"]:
+                faults[key] = ("checker_error", f"Invalid criterion result: {key}")
+            else:
+                results[key] = row["raw"]
+        # A malformed item does not erase valid siblings in the same report.
+        if observations is not None:
+            for row in reward["criteria"]:
+                key = row["name"]
+                if results.get(key) is False:
+                    observations[key] = dict(reason=row.get("reasoning") or row.get("description")
+                                             or f"Check {key} rejected the submitted artifact",
+                                             exit_code=result.code, output=result.output)
+        if worker_evidence is not None:
+            worker_evidence.update({k: v for k, v in result.report.get("observations", {}).items() if k in results})
+        if faults:
+            failed = next(iter(faults))
+            kind, message = faults[failed]
+            raise ValueError(message)
         missing = suite.files["checks"].keys() - results.keys()
         if missing:
             failed, kind = next(iter(missing)) if len(missing) == 1 else None, "contract_error"
             raise ValueError("Missing RewardKit criteria")
-        if reward["score"] != all(results.values()):
+        if not results or reward["score"] != all(results.values()):
             raise ValueError("Incomplete or inconsistent RewardKit results")
-    except (KeyError, TypeError, ValueError) as exc:
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
         rule = failed if isinstance(failed, str) and failed in suite.files["checks"] else None
         ctx.event(
             "checker_error",
             target=target,
             name=name,
-            rule=rule, error_type=kind,
+            rule=rule, error_type=kind, diagnostic=diagnostic,
             exit_code=result.code,
             output=str(exc),
         )
-        raise CheckerError(target, f"Grading failed on {name}: {exc}", rule, kind) from exc
-    if observations is not None:
-        for row in reward["criteria"]:
-            if not row["raw"]:
-                key = row["name"]
-                observations[key] = dict(reason=row.get("reasoning") or row.get("description")
-                                         or f"Check {key} rejected the submitted artifact",
-                                         exit_code=result.code, output=result.output)
+        raise CheckerError(target, f"Grading failed on {name}: {exc}", rule, kind, results, diagnostic) from exc
     ctx.event("grade", name=name, checks=results, rewardkit=reward)
     return results
 
@@ -361,26 +416,29 @@ def grade(ctx, suite, artifact_dir, name, target="verifier", *, observations=Non
 class InitialVerifier:
     def run(self, ctx) -> None:
         """Build ctx.initial from public success criteria and workspace, then test numeric boundaries."""
-        feedback = ctx.feedback.get("feedback") if ctx.feedback.get("target") == "verifier" else None
+        directed = ctx.feedback if ctx.feedback.get("target") == "verifier" else {}
+        ids = directed.get("criterion_ids")
         previous = ctx.initial.files if ctx.initial else None
-        ctx.initial = ctx.grader = None
-        if feedback and any(e["stage"] == "verifier" and e["action"] == "checker_error"
-                            and e["attempt"] == ctx.attempt - 1 for e in ctx.history[ctx.task_start:]):
-            previous = None
+        scope = {}
+        if ids:
+            # Only expose this agent's own earlier work, never downstream patches or submissions.
+            previous = dict(checks={k: previous["checks"][k] for k in ids})
+            scope["criterion_ids"] = ids
+        else:
+            ctx.initial = ctx.grader = None
         spec = ctx.ask(
-            "verifier",
-            WRITE,
-            task_instruction=ctx.plan["task_instruction"],
+            "verifier", WRITE, task_instruction=ctx.plan["task_instruction"],
             workspace={k: ctx.workspace[k] for k in ("files", "directories", "base_image", "install")},
-            previous=previous,
-            feedback=feedback,
+            previous=previous, feedback=directed.get("feedback"), **scope,
         )
-        ctx.initial = compile_suite(ctx, spec, "initial", retry_syntax=True)
-        ctx.grader = ctx.initial
-        check_boundaries(ctx, ctx.initial, "verifier")
-        empty = ctx.folder / "empty"
-        empty.mkdir(exist_ok=True)
-        grade(ctx, ctx.initial, empty, "verifier-empty")
-        ctx.event(
-            "initial_verifier", rules=list(spec["checks"]), path=str(ctx.initial.folder.relative_to(ctx.root))
-        )
+        if ids:
+            if spec["checks"].keys() != set(ids):
+                raise Problem("verifier", "Only the requested criteria may be repaired")
+            spec = dict(checks={**ctx.grader.files["checks"], **spec["checks"]})
+        suite = compile_suite(ctx, spec, "initial", retry_syntax=True)
+        check_boundaries(ctx, suite, "verifier")
+        if not ids:
+            ctx.initial = suite
+        ctx.grader = suite
+        ctx.event("initial_verifier", rules=list(suite.files["checks"]),
+                  path=str(suite.folder.relative_to(ctx.root)))

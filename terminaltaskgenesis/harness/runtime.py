@@ -36,6 +36,7 @@ class Result:
     code: int
     output: str
     report: Optional[dict] = None
+    stderr: str = ""
 
 
 def stage_submission(artifacts):
@@ -46,7 +47,7 @@ def stage_submission(artifacts):
 
 
 class Docker:
-    def cli(self, *args, timeout=90, check=True, stdin=None, strict_utf8=False):
+    def cli(self, *args, timeout=90, check=True, stdin=None, strict_utf8=False, separate_streams=False):
         if not shutil.which("docker"):
             raise InfrastructureError(
                 "Docker is required for workspace execution. Use --until planning for a draft."
@@ -55,7 +56,7 @@ class Docker:
             ["docker", *args],
             stdin=stdin,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE if separate_streams else subprocess.STDOUT,
             timeout=timeout,
         )
         # Preserve literal CR and CRLF. Only diagnostic logs may replace invalid bytes.
@@ -64,6 +65,8 @@ class Docker:
         except UnicodeDecodeError as exc:
             raise RuntimeError(f"docker {args[0]} returned invalid UTF-8 at byte {exc.start}") from exc
         result = Result(proc.returncode, output[-5000:])
+        if separate_streams:
+            result.stderr = proc.stderr.decode("utf-8", errors="replace")[-5000:]
         if check and result.code:
             raise InfrastructureError(f"docker {args[0]} failed: {result.output}")
         return result
@@ -97,7 +100,8 @@ class Docker:
             stream.seek(0)
             self.cli("cp", "-a", "-", name + ":/", stdin=stream)
 
-    def execute(self, image, script, *, capture=None, outputs=(), submission=None, experiment=None, grading=False):
+    def execute(self, image, script, *, capture=None, outputs=(), submission=None, experiment=None, grading=False,
+                capture_on_success=False, capture_outputs=None):
         with _DOCKER_SLOTS:
             name = "terminaltaskgenesis-" + uuid4().hex
             # A judge sees the public image and an isolated copy of the submitted files.
@@ -110,9 +114,9 @@ class Docker:
                 ready = f"/tmp/{name}.ready"
                 command = [stage_submission(outputs) + f": > {ready}\n" + script]
             if capture is not None:
-                outputs = [relative(path) for path in outputs]
+                collect = [relative(path) for path in (outputs if capture_outputs is None else capture_outputs)]
                 inventory = f"/tmp/{name}.outputs"
-                command = [_CAPTURE, "capture", script, inventory, *("/app/" + p for p in outputs)]
+                command = [_CAPTURE, "capture", command[0], inventory, *("/app/" + p for p in collect)]
             # Only the private controller can switch identities and manage Worker files.
             # RewardKit verifies that submitted code has no capabilities before exec.
             if grading:
@@ -146,7 +150,8 @@ class Docker:
                     "-a",
                     name,
                     check=False,
-                    strict_utf8=experiment is not None,
+                    strict_utf8=experiment is not None and capture_outputs is None,
+                    separate_streams=capture_outputs is not None,
                     timeout=90 if submission is not None or experiment is not None else 600,
                 )
                 result.code = int(self.cli("inspect", "--format", "{{.State.ExitCode}}", name).output)
@@ -171,17 +176,17 @@ class Docker:
                             except ValueError:
                                 if not result.code:
                                     raise
-                if capture is not None:
+                if capture is not None and (result.code == 0 or not capture_on_success):
                     with tempfile.TemporaryDirectory() as tmp:
                         flags = Path(tmp) / "present"
                         self.cli("cp", name + ":" + inventory, str(flags))
-                        if flags.is_symlink() or not flags.is_file() or flags.stat().st_size != len(outputs):
+                        if flags.is_symlink() or not flags.is_file() or flags.stat().st_size != len(collect):
                             raise InfrastructureError("Missing or incomplete handoff inventory")
                         present = flags.read_bytes()
                         if set(present) - set(b"01"):
                             raise InfrastructureError("Invalid handoff inventory")
                     capture.mkdir(parents=True)
-                    for path, exists in zip(outputs, present):
+                    for path, exists in zip(collect, present):
                         if exists == ord("0"):
                             continue
                         dest = capture / path

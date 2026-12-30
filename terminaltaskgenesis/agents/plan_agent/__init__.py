@@ -2,38 +2,18 @@
 
 from copy import deepcopy
 import json
+import shlex
 from pathlib import PurePosixPath
 from decimal import Decimal
 from typing import Optional
 
+from jsonschema import Draft202012Validator
+
 from ...harness.core import Problem, ReferenceProblem, Run, save
-from ...protocols.schemas import contract, number, validate
+from ...protocols.schemas import contract, validate
+from ...harness.invocation import resolve_case
 from ...harness.task import AGENT_TIMEOUT
 from .prompts import PLAN
-
-
-def is_runtime(task, rule):
-    """Only a path with two possible observation times needs an explicit phase."""
-    return rule.get("phase") == "runtime" or rule["artifact"] not in task["deliverables"]
-
-
-def handoff_path(task, rule):
-    path = rule["artifact"]
-    return task["runtime_outputs"][path]["producer"] if is_runtime(task, rule) else path
-
-
-def output_bindings(task):
-    """All criteria for the same artifact at the same time share its one public schema."""
-    rules = task["success_criteria"]
-    schemas = {(rule["artifact"], is_runtime(task, rule)): rule["output_schema"]
-               for rule in rules.values() if "output_schema" in rule}
-    bindings = {}
-    if schemas:
-        for key, rule in rules.items():
-            target = rule["artifact"], is_runtime(task, rule)
-            if target in schemas:
-                bindings[key] = (*target, schemas[target])
-    return bindings
 
 
 def numeric_limits(rule: dict) -> tuple[Optional[Decimal], Optional[Decimal]]:
@@ -50,20 +30,10 @@ def accepts_number(rule: dict, value: Decimal) -> bool:
     return (lower is None or value >= lower) and (upper is None or value <= upper)
 
 
-def public_condition(rule: dict, task=None) -> str:
-    description = f"{rule['text']} (artifact `{rule['artifact']}`)"
-    if task and is_runtime(task, rule):
-        description += f" after running `{handoff_path(task, rule)}`"
-    elif rule.get("phase") == "handoff":
-        description += " at handoff"
-    if "baseline" in rule:
-        description += f" against the initial `{rule['baseline']}`"
-    target = rule.get("reference")
-    if not number(target):
-        if target is None:
-            return description
-        expected = json.dumps(target, ensure_ascii=False)
-        return f"{description}. The result must equal {expected}."
+def public_condition(rule: dict) -> str:
+    description = rule["text"]
+    if "reference" not in rule:
+        return description
 
     lower, upper = numeric_limits(rule)
     if lower is None:
@@ -75,7 +45,7 @@ def public_condition(rule: dict, task=None) -> str:
     else:
         condition = f"{lower:f} <= value <= {upper:f}"
     if "tolerance" in rule:
-        description += f". Target {target}, absolute tolerance {rule['tolerance']}"
+        description += f". Target {rule['reference']}, absolute tolerance {rule['tolerance']}"
     return f"{description}. Pass if `{condition}`."
 
 
@@ -86,9 +56,38 @@ SECTIONS = {
     "input": "Input",
     "deliverables": "Output / Deliverables",
     "runtime_outputs": "Runtime Outputs",
+    "invocation": "Invocation",
     "constraints": "Constraints",
     "success_criteria": "Success Criteria",
 }
+
+
+def _render_invocation(task):
+    invocation = task["invocation"]
+    command = shlex.join(resolve_case(task, {}, {})["argv"])
+    yield from ("Default command in /app", "", "```sh", command, "```", "",
+                "Argument values and input contents are fixed except as indicated below.")
+    if invocation.get("stdin"):
+        yield "- The program accepts standard input."
+    for index, arg in enumerate(invocation["argv"]):
+        if isinstance(arg, str):
+            continue
+        if "parameter" in arg:
+            allowed = "one string"
+            if "choices" in arg:
+                allowed = "one of " + json.dumps(arg["choices"], ensure_ascii=False)
+            yield f"- Argument {index} (`{arg['parameter']}`) accepts {allowed}."
+            continue
+        role = next(k for k in arg if k not in ("variable", "replaceable"))
+        changes = []
+        if arg.get("variable"):
+            changes.append("the relative path may vary")
+        if arg.get("replaceable"):
+            changes.append("the input contents may vary within the specified domain")
+        if role == "output_dir":
+            changes.append("declared outputs below this directory retain their relative paths")
+        if changes:
+            yield f"- `{arg[role]}` ({role.replace('_', ' ')}) — {', '.join(changes)}."
 
 
 def render_instruction(task: dict) -> str:
@@ -109,13 +108,15 @@ def render_instruction(task: dict) -> str:
                     if "when" in entry:
                         detail += f", when {entry['when']}"
                 lines.append(f"- `{path}` ({detail}) — {entry['description']}")
+                if "output_schema" in entry:
+                    schema = json.dumps(entry["output_schema"], ensure_ascii=False, indent=2)
+                    lines.extend(["", f"JSON Schema for `{path}`", "", "```json", schema, "```", ""])
+        elif field == "invocation":
+            lines.extend(_render_invocation(task))
         elif field == "success_criteria":
             lines.append("All criteria must hold.")
             for key, rule in value.items():
-                lines.append(f"- {key} — {public_condition(rule, task)}")
-                if "output_schema" in rule:
-                    schema = json.dumps(rule["output_schema"], ensure_ascii=False, indent=2)
-                    lines.extend(["", f"JSON Schema for `{rule['artifact']}` ({key})", "", "```json", schema, "```", ""])
+                lines.append(f"- {key} — {public_condition(rule)}")
         else:
             lines.append(value)
     lines.extend([
@@ -124,14 +125,6 @@ def render_instruction(task: dict) -> str:
         "Do not cheat by using online solutions or hints specific to this task.",
     ])
     return "\n".join(lines) + "\n"
-
-
-def _reference(section, key, item, field, options):
-    if item.get(field) not in options:
-        raise ReferenceProblem(
-            "planning", ["task_instruction", section, key, field], item.get(field),
-            f"Select a declared {field} for {key!r}", sorted(options),
-        )
 
 
 def validate_instruction(task: dict) -> None:
@@ -144,10 +137,19 @@ def validate_instruction(task: dict) -> None:
 
 
 def _check_output_schema(schema, field):
-    """Each required key must be defined by its enclosing object."""
-    if schema["type"] == "array":
+    """Check relationships between schema fields, including nested declarations."""
+    for lower, upper in (("minimum", "maximum"), ("minItems", "maxItems")):
+        if lower in schema and upper in schema and schema[lower] > schema[upper]:
+            raise ReferenceProblem("planning", field + [upper], schema[upper], f"Must be at least {lower}")
+    if "enum" in schema:
+        validator = Draft202012Validator(schema)
+        for index, value in enumerate(schema["enum"]):
+            if not validator.is_valid(value):
+                raise ReferenceProblem("planning", field + ["enum", index], value,
+                                       "Enum values must satisfy the declared type and constraints")
+    if "items" in schema:
         _check_output_schema(schema["items"], field + ["items"])
-    elif schema["type"] == "object":
+    elif "properties" in schema:
         fields = schema["properties"]
         required = schema["required"]
         if len(set(required)) != len(required) or not set(required) <= fields.keys():
@@ -159,9 +161,59 @@ def _check_output_schema(schema, field):
             _check_output_schema(schema["additionalProperties"], field + ["additionalProperties"])
 
 
+def _validate_invocation(task):
+    def paths(group, kind):
+        return {path for path, item in task[group].items() if item["type"] == kind}
+
+    outputs = paths("runtime_outputs", "file")
+    roots = {str(p) for path in outputs for p in PurePosixPath(path).parents if p.parts}
+    allowed = {
+        "deliverable": paths("deliverables", "file"),
+        "input_file": paths("initial_state", "file"),
+        "input_dir": paths("initial_state", "directory"),
+        "output_file": outputs,
+        "output_dir": roots | paths("runtime_outputs", "directory"),
+    }
+    base = ["task_instruction", "invocation", "argv"]
+    argv = task["invocation"]["argv"]
+    if not argv[0] or isinstance(argv[0], dict) and "deliverable" not in argv[0]:
+        raise ReferenceProblem("planning", base + [0], argv[0], "Use a fixed executable or a deliverable file")
+    entries, keys, bindings = set(), set(), set()
+    for i, arg in enumerate(argv):
+        if isinstance(arg, str):
+            continue
+        if "parameter" in arg:
+            kind = "parameter"
+            if "choices" in arg and arg["default"] not in arg["choices"]:
+                raise ReferenceProblem("planning", base + [i, "default"], arg["default"],
+                                       "Select a default from choices", arg["choices"])
+        else:
+            kind = next(k for k in arg if k in allowed)
+            if arg[kind] not in allowed[kind]:
+                raise ReferenceProblem("planning", base + [i, kind], arg[kind],
+                                       f"Select an existing {kind} path", sorted(allowed[kind]))
+        key = arg[kind]
+        if key in keys:
+            raise ReferenceProblem("planning", base + [i, kind], key, "Use each argument key once")
+        keys.add(key)
+        if kind == "deliverable":
+            entries.add(key)
+        elif (kind in ("output_file", "output_dir")
+              or kind in ("input_file", "input_dir") and key in task["runtime_outputs"]):
+            bindings.add(key)
+    if not entries:
+        raise ReferenceProblem("planning", base, argv,
+                               "Bind the program using a deliverable file", sorted(allowed["deliverable"]))
+    for path in sorted(bindings):
+        for parent in PurePosixPath(path).parents:
+            if str(parent) in bindings:
+                raise ReferenceProblem("planning", base, path, f"Output is already bound through {parent}")
+    return entries
+
+
 def _validate_relations(task):
     """Check only relations between individually schema-valid fields."""
-    outputs, runtime = task["deliverables"], task["runtime_outputs"]
+    producers = _validate_invocation(task) if "invocation" in task else task["deliverables"]
     types = {}
     for field in ("initial_state", "deliverables", "runtime_outputs"):
         for path, item in task[field].items():
@@ -169,31 +221,16 @@ def _validate_relations(task):
             if types.setdefault(path, kind) != kind:
                 raise ReferenceProblem("planning", ["task_instruction", field, path, "type"], kind,
                                        f"Conflicting path types for {path}")
-            if field == "runtime_outputs":
-                _reference(field, path, item, "producer", outputs)
+            if field == "runtime_outputs" and item["producer"] not in producers:
+                target = "program entry" if "invocation" in task else "deliverable"
+                raise ReferenceProblem("planning", ["task_instruction", field, path, "producer"], item["producer"],
+                                       f"Select a declared {target}", sorted(producers))
+            if "output_schema" in item:
+                _check_output_schema(item["output_schema"], ["task_instruction", field, path, "output_schema"])
     for path in types:
         for parent in PurePosixPath(path).parents:
             if types.get(str(parent)) == "file":
                 raise ReferenceProblem("planning", ["task_instruction"], path, f"File {parent} cannot contain {path}")
-    schemas = {}
-    for key, rule in task["success_criteria"].items():
-        section = "success_criteria"
-        _reference(section, key, rule, "artifact", outputs.keys() | runtime.keys())
-        path = rule["artifact"]
-        phases = [phase for phase, paths in (("handoff", outputs), ("runtime", runtime)) if path in paths]
-        if len(phases) > 1 or "phase" in rule:
-            _reference(section, key, rule, "phase", phases)
-        if "output_schema" in rule:
-            field = ["task_instruction", section, key, "output_schema"]
-            if types[path] != "file":
-                raise ReferenceProblem("planning", field, path, "JSON Schema requires a file artifact")
-            binding = (path, is_runtime(task, rule))
-            if binding in schemas:
-                raise ReferenceProblem("planning", field, path, f"Schema already declared under {schemas[binding]}")
-            schemas[binding] = key
-            _check_output_schema(rule["output_schema"], field)
-        if "baseline" in rule:
-            _reference(section, key, rule, "baseline", task["initial_state"])
 
 
 class PlanningAgent:
@@ -202,21 +239,30 @@ class PlanningAgent:
         previous = ctx.proposed_plan or ctx.plan
         ctx.proposed_plan = {}
         feedback = ctx.repair_reason
-        if feedback and not isinstance(feedback, dict):
-            feedback = next((e["feedback"] for e in reversed(ctx.history)
-                             if e["attempt"] == ctx.attempt - 1 and e["action"] == "ambiguity"
-                             and e["role"] in ("verifier", "refinement")), feedback)
+        scope = {}
+        if feedback:
+            ambiguity = next((e["feedback"] for e in reversed(ctx.history)
+                              if e["attempt"] == ctx.attempt - 1 and e["action"] == "ambiguity"
+                              and e["role"] in ("verifier", "refinement")), None)
+            if ambiguity:
+                if isinstance(feedback, dict):
+                    # Keep the public scope of the request, but only the judge's wording.
+                    scope["clarification_ids"] = list(dict.fromkeys(
+                        item["criterion"] for item in ambiguity["needs_planning"]
+                    ))
+                else:
+                    feedback = ambiguity  # Direct clarification in a debug run without Stage 7.
         reply = ctx.ask(
             "planning", PLAN, research=ctx.idea, feedback=feedback,
-            previous=previous if feedback else None,
+            previous=previous if feedback else None, **scope,
         )
-        clarifying = isinstance(feedback, dict) and "needs_planning" in feedback
+        clarifying = "rebuild_environment" in reply
         reuse = False
         if clarifying:
             proposal = deepcopy(previous)
             task = proposal["task_instruction"]
             for field, value in reply["task_instruction"].items():
-                if isinstance(value, dict):
+                if field in ("initial_state", "deliverables", "runtime_outputs", "success_criteria"):
                     task[field].update(value)
                 else:
                     task[field] = value
@@ -238,14 +284,16 @@ class PlanningAgent:
                 break
             except ReferenceProblem as exc:
                 ctx.reject("planning", proposal, exc.feedback)
-                if retry or not exc.feedback.get("options"):
+                path = exc.feedback["field"]
+                invocation = path[:2] == ["task_instruction", "invocation"]
+                if retry or not (invocation or exc.feedback.get("options")):
                     raise
                 patch = ctx.ask("planning", PLAN, previous=proposal, feedback=exc.feedback, research=ctx.idea)
-                _, section, key, field = exc.feedback["field"]
-                if field == "artifact":
-                    # Observation time belongs to the selected target.
-                    task[section][key].pop("phase", None)
-                task[section][key].update(patch["task_instruction"][section][key])
+                if invocation:
+                    task["invocation"] = patch["task_instruction"]["invocation"]
+                else:
+                    _, section, key, field = path
+                    task[section][key][field] = patch["task_instruction"][section][key][field]
 
         ctx.plan = proposal
         ctx.proposed_plan = {}

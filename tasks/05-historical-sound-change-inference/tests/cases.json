@@ -1,0 +1,268 @@
+{
+  "outputs": {
+    "default": {
+      "argv": [
+        "python3",
+        "solve.py",
+        "input",
+        "output"
+      ],
+      "implicit_files": [
+        {
+          "output": "output/result.json",
+          "path": "output/result.json",
+          "raw": false
+        },
+        {
+          "output": "output/report.txt",
+          "path": "output/report.txt",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 30
+    }
+  },
+  "schema": {
+    "default": {
+      "argv": [
+        "python3",
+        "solve.py",
+        "input",
+        "output"
+      ],
+      "implicit_files": [
+        {
+          "output": "output/result.json",
+          "path": "output/result.json",
+          "raw": false
+        },
+        {
+          "output": "output/report.txt",
+          "path": "output/report.txt",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 30
+    },
+    "infeasible": {
+      "argv": [
+        "python3",
+        "solve.py",
+        "input",
+        "output"
+      ],
+      "implicit_files": [
+        {
+          "output": "output/result.json",
+          "path": "output/result.json",
+          "raw": false
+        },
+        {
+          "output": "output/report.txt",
+          "path": "output/report.txt",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 30
+    }
+  },
+  "contact_optimality": {
+    "public": {
+      "argv": [
+        "python3",
+        "solve.py",
+        "input",
+        "output"
+      ],
+      "implicit_files": [
+        {
+          "output": "output/result.json",
+          "path": "output/result.json",
+          "raw": false
+        },
+        {
+          "output": "output/report.txt",
+          "path": "output/report.txt",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 30
+    },
+    "lexicographic": {
+      "argv": [
+        "python3",
+        "solve.py",
+        "input",
+        "output"
+      ],
+      "implicit_files": [
+        {
+          "output": "output/result.json",
+          "path": "output/result.json",
+          "raw": false
+        },
+        {
+          "output": "output/report.txt",
+          "path": "output/report.txt",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 30
+    }
+  },
+  "history_validity": {
+    "private": {
+      "argv": [
+        "python3",
+        "solve.py",
+        "input",
+        "output"
+      ],
+      "implicit_files": [
+        {
+          "output": "output/result.json",
+          "path": "output/result.json",
+          "raw": false
+        },
+        {
+          "output": "output/report.txt",
+          "path": "output/report.txt",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 30
+    },
+    "public": {
+      "argv": [
+        "python3",
+        "solve.py",
+        "input",
+        "output"
+      ],
+      "implicit_files": [
+        {
+          "output": "output/result.json",
+          "path": "output/result.json",
+          "raw": false
+        },
+        {
+          "output": "output/report.txt",
+          "path": "output/report.txt",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 30
+    }
+  },
+  "descent_baseline": {
+    "baseline": {
+      "argv": [
+        "python3",
+        "solve.py",
+        "input",
+        "output"
+      ],
+      "implicit_files": [
+        {
+          "output": "output/result.json",
+          "path": "output/result.json",
+          "raw": false
+        },
+        {
+          "output": "output/report.txt",
+          "path": "output/report.txt",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 30
+    },
+    "none": {
+      "argv": [
+        "python3",
+        "solve.py",
+        "input",
+        "output"
+      ],
+      "implicit_files": [
+        {
+          "output": "output/result.json",
+          "path": "output/result.json",
+          "raw": false
+        },
+        {
+          "output": "output/report.txt",
+          "path": "output/report.txt",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 30
+    }
+  },
+  "determinism": {
+    "run1": {
+      "argv": [
+        "python3",
+        "solve.py",
+        "input",
+        "output"
+      ],
+      "implicit_files": [
+        {
+          "output": "output/result.json",
+          "path": "output/result.json",
+          "raw": true
+        },
+        {
+          "output": "output/report.txt",
+          "path": "output/report.txt",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 30
+    },
+    "run2": {
+      "argv": [
+        "python3",
+        "solve.py",
+        "input",
+        "output"
+      ],
+      "implicit_files": [
+        {
+          "output": "output/result.json",
+          "path": "output/result.json",
+          "raw": true
+        },
+        {
+          "output": "output/report.txt",
+          "path": "output/report.txt",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 30
+    }
+  },
+  "offline": {
+    "offline": {
+      "argv": [
+        "python3",
+        "solve.py",
+        "input",
+        "output"
+      ],
+      "implicit_files": [
+        {
+          "output": "output/result.json",
+          "path": "output/result.json",
+          "raw": false
+        },
+        {
+          "output": "output/report.txt",
+          "path": "output/report.txt",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 30
+    }
+  }
+}

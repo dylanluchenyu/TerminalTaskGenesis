@@ -1,0 +1,312 @@
+{
+  "invocation": {
+    "valid_workspace_invocation": {
+      "argv": [
+        "python3",
+        {
+          "workspace": "drift_report.py"
+        },
+        "--reference",
+        {
+          "workspace": "reference.jsonl"
+        },
+        "--current",
+        {
+          "workspace": "current.jsonl"
+        },
+        "--config",
+        {
+          "workspace": "config.json"
+        },
+        "--output",
+        {
+          "output": "report.json",
+          "path": "report.json",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 10
+    }
+  },
+  "window": {
+    "select_greatest_distinct_snapshots": {
+      "argv": [
+        "python3",
+        {
+          "workspace": "drift_report.py"
+        },
+        "--reference",
+        {
+          "fixture": "window_ref.jsonl"
+        },
+        "--current",
+        {
+          "fixture": "window_cur.jsonl"
+        },
+        "--config",
+        {
+          "fixture": "window_cfg.json"
+        },
+        "--output",
+        {
+          "output": "report.json",
+          "path": "report.json",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 10
+    }
+  },
+  "coverage": {
+    "exact_sorted_topic_union": {
+      "argv": [
+        "python3",
+        {
+          "workspace": "drift_report.py"
+        },
+        "--reference",
+        {
+          "fixture": "coverage_ref.jsonl"
+        },
+        "--current",
+        {
+          "fixture": "coverage_cur.jsonl"
+        },
+        "--config",
+        {
+          "fixture": "coverage_cfg.json"
+        },
+        "--output",
+        {
+          "output": "report.json",
+          "path": "report.json",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 10
+    }
+  },
+  "calculation": {
+    "ordered_pair_gaussian_mmd": {
+      "argv": [
+        "python3",
+        {
+          "workspace": "drift_report.py"
+        },
+        "--reference",
+        {
+          "fixture": "calc_ref.jsonl"
+        },
+        "--current",
+        {
+          "fixture": "calc_cur.jsonl"
+        },
+        "--config",
+        {
+          "fixture": "calc_cfg.json"
+        },
+        "--output",
+        {
+          "output": "report.json",
+          "path": "report.json",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 10
+    }
+  },
+  "decisions": {
+    "drift_and_stable_threshold": {
+      "argv": [
+        "python3",
+        {
+          "workspace": "drift_report.py"
+        },
+        "--reference",
+        {
+          "fixture": "decision_ref.jsonl"
+        },
+        "--current",
+        {
+          "fixture": "decision_cur.jsonl"
+        },
+        "--config",
+        {
+          "fixture": "decision_cfg.json"
+        },
+        "--output",
+        {
+          "output": "report.json",
+          "path": "report.json",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 10
+    },
+    "equality_at_threshold": {
+      "argv": [
+        "python3",
+        {
+          "workspace": "drift_report.py"
+        },
+        "--reference",
+        {
+          "fixture": "boundary_ref.jsonl"
+        },
+        "--current",
+        {
+          "fixture": "boundary_cur.jsonl"
+        },
+        "--config",
+        {
+          "fixture": "boundary_cfg.json"
+        },
+        "--output",
+        {
+          "output": "report.json",
+          "path": "report.json",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 10
+    }
+  },
+  "insufficient": {
+    "missing_side_is_insufficient": {
+      "argv": [
+        "python3",
+        {
+          "workspace": "drift_report.py"
+        },
+        "--reference",
+        {
+          "fixture": "insufficient_ref.jsonl"
+        },
+        "--current",
+        {
+          "fixture": "insufficient_cur.jsonl"
+        },
+        "--config",
+        {
+          "fixture": "insufficient_cfg.json"
+        },
+        "--output",
+        {
+          "output": "report.json",
+          "path": "report.json",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 10
+    }
+  },
+  "validation": {
+    "malformed_json_rejected": {
+      "argv": [
+        "python3",
+        {
+          "workspace": "drift_report.py"
+        },
+        "--reference",
+        {
+          "fixture": "bad_json_ref.jsonl"
+        },
+        "--current",
+        {
+          "fixture": "valid_cur.jsonl"
+        },
+        "--config",
+        {
+          "fixture": "valid_cfg.json"
+        },
+        "--output",
+        {
+          "output": "report.json",
+          "path": "report.json",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 10
+    },
+    "invalid_config_rejected": {
+      "argv": [
+        "python3",
+        {
+          "workspace": "drift_report.py"
+        },
+        "--reference",
+        {
+          "fixture": "valid_ref.jsonl"
+        },
+        "--current",
+        {
+          "fixture": "valid_cur.jsonl"
+        },
+        "--config",
+        {
+          "fixture": "bad_cfg.json"
+        },
+        "--output",
+        {
+          "output": "report.json",
+          "path": "report.json",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 10
+    },
+    "empty_topic_rejected": {
+      "argv": [
+        "python3",
+        {
+          "workspace": "drift_report.py"
+        },
+        "--reference",
+        {
+          "fixture": "empty_topic_ref.jsonl"
+        },
+        "--current",
+        {
+          "fixture": "valid_cur.jsonl"
+        },
+        "--config",
+        {
+          "fixture": "valid_cfg.json"
+        },
+        "--output",
+        {
+          "output": "report.json",
+          "path": "report.json",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 10
+    },
+    "existing_report_unchanged": {
+      "shell": "cp sentinel.json report.json; python3 drift_report.py --reference badref.jsonl --current validcur.jsonl --config validcfg.json --output report.json",
+      "implicit_files": [
+        {
+          "fixture": "sentinel.json"
+        },
+        {
+          "fixture": "badref.jsonl"
+        },
+        {
+          "fixture": "validcur.jsonl"
+        },
+        {
+          "fixture": "validcfg.json"
+        },
+        {
+          "workspace": "drift_report.py"
+        },
+        {
+          "output": "report.json",
+          "path": "report.json",
+          "raw": false
+        }
+      ],
+      "timeout_sec": 10
+    }
+  }
+}

@@ -4,7 +4,7 @@ import json
 
 from jsonschema import Draft202012Validator
 
-from .return_format import examples, return_format
+from .return_format import prompt_examples, return_format
 from .schemas import InvalidResponse, obj, unique, validate
 
 
@@ -21,6 +21,14 @@ def _flat(item, defs):
     return fields is not None and "key" not in fields
 
 
+def _option(option, choices):
+    # A map normally travels as rows. In a union with literal arrays, even []
+    # would be ambiguous, so give just that map branch an explicit envelope.
+    if isinstance(option.get("additionalProperties"), dict) and any(c.get("type") == "array" for c in choices):
+        return obj(entries=option)
+    return option
+
+
 def _strict(node, defs):
     if "$ref" in node and len(node) == 1:
         return dict(node)
@@ -30,7 +38,8 @@ def _strict(node, defs):
     if any(k in node for k in ("if", "then", "else", "dependentRequired", "oneOf", "allOf")):
         raise ValueError("Use explicit anyOf branches for conditional reply shapes")
     if "anyOf" in node:
-        return {"anyOf": [_strict(option, defs) for option in node["anyOf"]]}
+        choices = node["anyOf"]
+        return {"anyOf": [_strict(_option(option, choices), defs) for option in choices]}
     if node.get("type") == "object":
         item = node.get("additionalProperties")
         if isinstance(item, dict):
@@ -40,6 +49,8 @@ def _strict(node, defs):
             else:
                 fields = {"value": _strict(item, defs)}
             rows = dict(type="array", items=obj(key=key, **fields))
+            if node.get("required"):
+                rows["description"] = "Required keys checked on decode: " + json.dumps(node["required"], ensure_ascii=False)
             for bound in ("min", "max"):
                 if bound + "Properties" in node:
                     rows[bound + "Items"] = node[bound + "Properties"]
@@ -59,10 +70,16 @@ def _strict(node, defs):
     # Strict transports lack 'not'. Preserve simple exclusions as guidance and
     # enforce them on the decoded value, without translating them into lookaheads.
     if "not" in node:
-        field["description"] = "Excluded by native validation: " + json.dumps(node["not"])
+        exclusion = "Excluded by native validation: " + json.dumps(node["not"])
+        field["description"] = (field.get("description", "") + " " + exclusion).strip()
     field.setdefault("type", "string")
     if "items" in node:
         field["items"] = _strict(node["items"], defs)
+        # Codex strict mode cannot enforce these array constraints. Decode
+        # validates them with the canonical schema, including nullable type pairs.
+        deferred = {k: node[k] for k in ("contains", "maxContains", "uniqueItems") if k in node}
+        if deferred:
+            field["description"] = "Checked on decode: " + json.dumps(deferred, separators=(",", ":"))
     return field
 
 
@@ -83,8 +100,11 @@ def _convert(value, canonical, wire=None):
         node = _resolve(node, defs)
         if "anyOf" in node:
             for option in node["anyOf"]:
-                branch = _strict(option, defs) if decoding else option
+                wire_option = _option(option, node["anyOf"])
+                branch = _strict(wire_option, defs) if decoding else option
                 if validator.evolve(schema=branch).is_valid(data):
+                    if wire_option is not option:
+                        return convert(data["entries"], option) if decoding else {"entries": convert(data, option)}
                     return convert(data, option)
             raise ValueError("No matching response branch")
         if node.get("type") == "array":
@@ -144,7 +164,7 @@ def parse_reply(raw, canonical):
 
 def prepare(canonical, prompt):
     wire = wire_schema(canonical)
-    samples = [encode(value, canonical) for value in examples(canonical)]
+    samples = [encode(value, canonical) for value in prompt_examples(canonical)]
     instructions = (
         "For maps encoded as rows, use the exact keys without duplicates. "
         "Use null for omitted optional fields."

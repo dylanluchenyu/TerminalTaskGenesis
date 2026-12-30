@@ -1,0 +1,38 @@
+schema_version = "1.4"
+artifacts = [ "/app/solve.py",]
+
+[task]
+name = "terminaltaskgenesis/historical-sound-change-inference-e95f3e058f"
+version = "1.0.0"
+description = "Historical Sound Change Inference"
+authors = []
+keywords = []
+
+[metadata]
+category = "optimization"
+subcategory = "directed graph historical explanation"
+tags = [ "offline", "phonological-innovations", "contact-spread", "inheritance", "exact-decimal", "tie-enumeration", "json",]
+
+[verifier]
+timeout_sec = 90.0
+environment_mode = "separate"
+collect = []
+
+[verifier.env]
+
+[agent]
+timeout_sec = 600.0
+
+[environment]
+network_mode = "no-network"
+build_timeout_sec = 420.0
+os = "linux"
+cpus = 1
+memory_mb = 1024
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[environment.env]
+
+[solution.env]

@@ -16,6 +16,16 @@ STAGES = ("research", "planning", "environment", "verifier", "solutions", "refin
 
 
 EVENT_CONTEXT = ContextVar("event_context", default={})
+TRACE_FILES = ContextVar("trace_files", default=None)
+
+
+def trace_path(path):
+    """Track only the model records written by this worker, when requested."""
+    files = TRACE_FILES.get()
+    if files is not None:
+        files.append(path)
+    return path
+
 
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
 
@@ -37,9 +47,11 @@ class InfrastructureError(RuntimeError):
 
 
 class Problem(Exception):
-    def __init__(self, target, message, *, evaluation=None):
+    def __init__(self, target, message, *, evaluation=None, feedback=None, criterion_ids=None):
         self.target = target
+        self.feedback = feedback
         self.evaluation = evaluation
+        self.criterion_ids = criterion_ids
         super().__init__(message)
 
 
@@ -47,10 +59,10 @@ class ReferenceProblem(Problem):
     """A typed field refers to an incompatible or undeclared object."""
 
     def __init__(self, target, field, actual, expected, options=()):
-        self.feedback = dict(kind="reference", field=list(field), actual=actual, expected=expected)
+        feedback = dict(kind="reference", field=list(field), actual=actual, expected=expected)
         if options:
-            self.feedback["options"] = list(options)
-        super().__init__(target, f"{'.'.join(map(str, field))}: {expected}, got {actual!r}")
+            feedback["options"] = list(options)
+        super().__init__(target, f"{'.'.join(map(str, field))}: {expected}, got {actual!r}", feedback=feedback)
 
 
 def require(condition, target, reason):
@@ -125,6 +137,7 @@ class Submission:
     steps: list = field(default_factory=list)
     output: str = ""
     artifact_dir: str = ""
+    precheck: dict | None = None
     attributes: dict = field(init=False)
 
     def __post_init__(self):
@@ -138,7 +151,7 @@ class Submission:
 
     @property
     def status(self):
-        return verdict(self.expected)
+        return FAIL if self.precheck else verdict(self.expected)
 
     @property
     def valid(self):
@@ -162,6 +175,7 @@ class Submission:
             evidence_path=str(directory / "submission.json"), evidence_ids=ids,
             judge_results=self.judge_results,
             criterion_labels=self.expected, label=self.status,
+            **(dict(precheck=self.precheck) if self.precheck else {}),
             **(dict(edit=self.edit, description=self.description) if self.edit else {}),
         )
 
@@ -198,7 +212,7 @@ class Run:
     runtime: object
     sources: list = field(default_factory=list)
     solutions: int = 4
-    steps: int = 3
+    steps: int = 5
     attempt: int = 0
     stage: str = "research"
     history: list = field(default_factory=list)
@@ -302,9 +316,10 @@ class Run:
 
     def reject(self, role, value, feedback):
         """One event ID per attempt, including simultaneous workers of the same role."""
-        seq = self.event("invalid_response", role=role, feedback=feedback)
+        diagnostic = feedback if TRACE_FILES.get() is None else dict(kind=feedback["kind"], field=feedback["field"])
+        seq = self.event("invalid_response", role=role, feedback=diagnostic)
         if self.folder.is_dir():
-            save(self.folder / f"rejected-{seq}.json", value)
+            save(trace_path(self.folder / f"rejected-{seq}.json"), value)
 
     def ask(self, role: str, prompt: str, **inputs) -> dict:
         """Request one role-specific JSON object. A routing request excludes normal results."""
@@ -325,7 +340,7 @@ class Run:
         trace = EVENT_CONTEXT.get() or (role in ("refinement", "judge") and self.folder.is_dir())
         seq = self.event("request", role=role, inputs=sorted(inputs))
         if trace:
-            save(self.folder / f"request-{seq}.json", inputs)
+            save(trace_path(self.folder / f"request-{seq}.json"), inputs)
         verifier = role in ("verifier", "verifier_repair")
         inputs = deepcopy(inputs)
         contract = response_schema(role, inputs)
@@ -343,7 +358,7 @@ class Run:
         kwargs = {}
         if structured:
             if raw_path is None and self.folder.is_dir():
-                raw_path = self.folder / f"response-{seq}.json"
+                raw_path = trace_path(self.folder / f"response-{seq}.json")
             kwargs = dict(contract=contract, raw_path=raw_path)
         else:
             prompt += "\n\n" + return_format(contract)
@@ -359,6 +374,9 @@ class Run:
                 validate(contract, result)
             if role in SOLUTION_INPUTS:
                 check_reply(role, inputs, result)
+            elif role == "refinement":
+                from ..agents.evaluation_refinement.schema import check_reply as check_refinement
+                check_refinement(inputs, result)
         except InvalidResponse as exc:
             rejected = exc.value
             if raw_path is not None and not structured:
@@ -374,8 +392,11 @@ class Run:
             reason = f"{role} protocol violation at {exc}"
             raise InvalidResponse(reason, rejected, exc.feedback) from exc
         if trace:
-            save(self.folder / f"answer-{seq}.json", result)
+            save(trace_path(self.folder / f"answer-{seq}.json"), result)
         self.event("response", role=role, fields=sorted(result), request_id=seq)
+        if "needs_research" in result:
+            feedback = result["needs_research"]
+            raise Problem("research", feedback["issue"], feedback=feedback)
         if "needs_planning" in result:
             reason = result["needs_planning"]
             if role in ("verifier", "refinement"):

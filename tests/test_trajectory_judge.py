@@ -1,16 +1,20 @@
 """The trajectory judge reviews only existing events and the current task's evidence."""
 
+from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock
 
 from test_pipeline import retry_review
 
-from terminaltaskgenesis.agents.trajectory_judge import TrajectoryJudge
-from terminaltaskgenesis.harness.core import FAIL, PASS, InfrastructureError, Run, Submission
+from terminaltaskgenesis.agents.trajectory_judge import TrajectoryJudge, accepted
+from terminaltaskgenesis.harness.core import FAIL, PASS, UNKNOWN, InfrastructureError, Run, Submission
 from terminaltaskgenesis.llm.model import MODEL_REQUESTS
-from terminaltaskgenesis.protocols.schemas import InvalidResponse
+from terminaltaskgenesis.protocols.return_format import examples
+from terminaltaskgenesis.protocols.schemas import InvalidResponse, response_schema, validate
+from terminaltaskgenesis.protocols.wire import decode, encode, prepare
 
 
 class TrajectoryJudgeTests(unittest.TestCase):
@@ -76,11 +80,39 @@ class TrajectoryJudgeTests(unittest.TestCase):
         self.assertEqual([e["action"] for e in inputs["trajectory"]],
                          ["solution_round", "submission", "submission", "solution_failure", "failure"])
 
+    def test_probe_outputs_are_indexed_once_per_judge_without_altering_the_log(self):
+        ctx = self.ctx
+        ctx.stage = "solutions"
+        probes = []
+        for seat in (1, 2):
+            probe = dict(id="probe-1", rule="old", script="inspect " * 70000,
+                         probe=dict(exit_code=seat, output=str(seat)),
+                         reference_script="control", reference=dict(exit_code=0, output="ok"))
+            probes.append(probe)
+            ctx.event("experiment", scope=f"trial/{seat}", **probe)
+        for seat in (2, 1):
+            ctx.event("judge_result", scope=f"trial/{seat}", experiments=[probes[seat - 1]],
+                      results=[dict(criterion_id="old", evidence_ids=["probe-1"])])
+        original = deepcopy(ctx.history)
+        inputs = self.review_failure("solutions", dict(decision="RESEARCH", finding=None))
+        events = inputs["trajectory"]
+        for event, seq in zip(events[2:4], (2, 1)):
+            self.assertEqual(event["experiment_events"], [seq])
+            self.assertNotIn("experiments", event)
+            observation = events[seq - 1]
+            self.assertEqual(observation["scope"], event["scope"])
+            self.assertEqual(observation["probe"], probes[seq - 1]["probe"])
+            self.assertEqual(observation["reference"], probes[seq - 1]["reference"])
+            self.assertNotIn("script", observation)
+            self.assertNotIn("reference_script", observation)
+        self.assertEqual(ctx.history[:4], original)
+
     def test_single_refinement_finding_is_preserved_without_redistribution(self):
         self.ctx.stage = "refinement"
         seq = self.ctx.event("rescore", version=5, errors=[{"criterion_id": "old"}])
         finding = retry_review("refinement", [seq], category="invalid_refinement",
                                cause="The last patch removed a mandatory check.")
+        finding["finding"]["criterion_ids"] = ["old"]
         inputs = self.review_failure("refinement", finding)
         self.assertEqual(inputs["available_stages"][-1], "refinement")
 
@@ -94,34 +126,114 @@ class TrajectoryJudgeTests(unittest.TestCase):
         self.model.assert_called_once()
         self.assertFalse(any(e["action"] == "review_error" for e in self.ctx.history))
 
-    def test_a_matched_score_matrix_requires_the_current_submission_mapping(self):
+    def test_disagreement_survives_review_even_with_no_retries_left(self):
         ctx = self.ctx
         ctx.plan["task_instruction"]["deliverables"] = {"result": {"type": "file"}}
         ctx.stage = "refinement"
-        ctx.event("solution_map", mapping={"s1": "good", "s2": "bad"})
+        ctx.remaining_retries = 0
+        ctx.grader = SimpleNamespace(files=dict(checks={"old": {}}))
+        mapping = {"s1": "good", "s2": "bad", "s3": "unknown"}
+        ctx.event("solution_map", mapping=mapping)
         rows = []
-        for key, name, label in (("s1", "good", PASS), ("s2", "bad", FAIL)):
+        for (key, name), label in zip(mapping.items(), (PASS, FAIL, UNKNOWN)):
             folder = ctx.folder / name
             folder.mkdir()
             (folder / "result").write_text(name)
             ctx.candidates.append(Submission(name, ":", folder, {"old": label}, {}, 0, "original"))
-            rows.append(dict(solution_id=key, label=label, actual_label=label, match=True,
-                             expected={"old": label}, actual={"old": label == PASS}))
-        evaluation = dict(status="matched", cases=rows, errors=[], rounds=0, version=0)
-        ctx.event("refinement_complete")
+            rows.append(dict(solution_id=key, label=label, actual_label=FAIL, match=label == FAIL,
+                             expected={"old": label}, actual={"old": False}))
+        errors = [dict(error_type="false_negative", solution_id="s1", criterion_id="old")]
+        evaluation = dict(complete=True, cases=rows, mapping=mapping, errors=errors, rounds=5, version=5)
+        self.assertTrue(accepted(ctx, evaluation))
+        self.assertFalse(accepted(ctx, dict(evaluation, complete=False)))
+        self.assertFalse(accepted(ctx, dict(evaluation, cases=rows[:-1])))
+        self.assertFalse(accepted(ctx, dict(evaluation, mapping=dict(mapping, s1="other"))))
+        self.assertFalse(accepted(ctx, dict(evaluation, cases=[rows[0], rows[0], rows[2]])))
+        stale = deepcopy(evaluation)
+        stale["cases"][2].update(expected={"old": FAIL}, label=FAIL)
+        self.assertFalse(accepted(ctx, stale))
+        stale = deepcopy(evaluation)
+        for actual in ({}, {"old": 0}, {"old": None}, {"old": True}):
+            stale["cases"][0]["actual"] = actual
+            self.assertFalse(accepted(ctx, stale))
+        del stale["cases"][0]["actual"]
+        self.assertFalse(accepted(ctx, stale))
+        evaluation.update(accepted=True, status="complete")
+        ctx.event("refinement_complete", version=5)
         self.model.return_value = dict(decision="PASS", finding=None)
         self.assertEqual(TrajectoryJudge().run(ctx, evaluation), self.model.return_value)
-        self.assertTrue(self.model.call_args.args[2]["acceptance"]["passed"])
-
-        ctx.attempt += 1
-        ctx.folder.mkdir()
-        ctx.stage = "refinement"
-        rows[0]["solution_id"] = "unmapped"
-        ctx.event("refinement_complete")
-        self.model.return_value = dict(decision="RESEARCH", finding=None)
-        self.assertEqual(TrajectoryJudge().run(ctx, evaluation), self.model.return_value)
-        self.assertFalse(self.model.call_args.args[2]["acceptance"]["passed"])
+        inputs = self.model.call_args.args[2]
+        self.assertTrue(inputs["acceptance"]["passed"])
+        self.assertEqual(inputs["evaluation"], evaluation)
+        self.assertEqual(inputs["remaining_retries"], 0)
+        self.assertFalse(any(e["action"] == "failure" for e in ctx.history))
         self.assertEqual(ctx.runtime.mock_calls, [])
+
+    def test_precheck_fail_requires_the_record_and_no_business_scores(self):
+        from terminaltaskgenesis.agents.initial_verifier.runner import precheck
+
+        ctx = self.ctx
+        ctx.plan["task_instruction"]["deliverables"] = {"result": {"type": "file"}}
+        ctx.grader = SimpleNamespace(files=dict(checks={"old": {}}))
+        good, bad = ctx.folder / "good", ctx.folder / "bad"
+        good.mkdir()
+        bad.mkdir()
+        (good / "result").write_text("done")
+        failed = precheck(bad, ctx.deliverables)
+        ctx.candidates = [
+            Submission("good", ":", good, {"old": PASS}, {}, 0, "original"),
+            Submission("bad", ":", bad, {}, {}, 0, "original", precheck=failed),
+        ]
+        rows = [
+            dict(solution_id="s1", expected={"old": PASS}, actual={"old": True}, label=PASS, actual_label=PASS),
+            dict(solution_id="s2", expected={}, actual={}, label=FAIL, actual_label=FAIL, precheck=failed),
+        ]
+        evaluation = dict(complete=True, cases=rows, mapping={"s1": "good", "s2": "bad"})
+        self.assertTrue(accepted(ctx, evaluation))
+        for change in (dict(precheck=None), dict(precheck=dict(failed, path="other")),
+                       dict(actual_label=PASS), dict(actual={"old": False}), dict(expected={"old": FAIL})):
+            with self.subTest(change=change):
+                self.assertFalse(accepted(ctx, dict(evaluation, cases=[rows[0], dict(rows[1], **change)])))
+
+    def test_refinement_retry_only_authorizes_checks_even_with_recorded_label_updates(self):
+        change = dict(solution_id="s-9", criterion_id="bound")
+        updates = [dict(change, event_id=i) for i in (2, 4)]
+        inputs = dict(
+            available_stages=["planning", "refinement"], acceptance=dict(passed=True),
+            task_instruction=dict(success_criteria={"bound": {}, "format": {}}),
+            trajectory=[dict(seq=1), dict(seq=2, action="label_update", **change),
+                        dict(seq=4, action="label_update", **change)],
+            evaluation=dict(mapping={"s-9": "trial"}, label_updates=updates),
+        )
+        schema = response_schema("judge", inputs)
+        wire, message = prepare(schema, "Review")
+        self.assertEqual(len(examples(schema)), 3)
+        for value in examples(schema):
+            validate(schema, value)
+            encoded = encode(value, schema)
+            validate(wire, encoded)
+            self.assertEqual(decode(encoded, schema), value)
+        self.assertIn("criterion_ids", message)
+        base = retry_review("refinement", [1], category="invalid_refinement")
+
+        def finding(**changes):
+            return dict(base, finding=dict(base["finding"], **changes))
+
+        for reply in (finding(criterion_ids=["format", "bound"]), finding(criterion_ids=["bound"], evidence_ids=[1, 4])):
+            validate(schema, reply)
+            self.assertEqual(decode(encode(reply, schema), schema), reply)
+        for reply in (
+            base, finding(criterion_ids=[]), finding(criterion_ids=["format", "format"]),
+            finding(criterion_ids=["wrong"]), finding(criterion_ids=["bound"], target="planning"),
+            finding(**change, evidence_ids=[4]), finding(**change, criterion_ids=["bound"], evidence_ids=[4]),
+            finding(solution_id="s-9", criterion_ids=["bound"]), finding(criterion_id="bound", criterion_ids=["bound"]),
+            *(finding(criterion_ids=["bound"], evidence_ids=[e]) for e in (True, "1", 1.0, 3)),
+        ):
+            with self.subTest(reply=reply):
+                with self.assertRaises(InvalidResponse):
+                    validate(schema, reply)
+                with self.assertRaises(ValueError):
+                    decode({"answer": reply}, schema)
 
     def test_unknown_event_in_otherwise_valid_finding_is_a_protocol_error(self):
         self.ctx.stage = "planning"

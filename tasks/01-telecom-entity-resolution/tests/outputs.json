@@ -1,0 +1,125 @@
+{
+  "deliverables": {
+    "entity_resolver.py": {
+      "type": "file"
+    }
+  },
+  "runtime_schemas": {
+    "input_snapshots": null,
+    "entity_resolver.py": null,
+    "output/entities.csv": null,
+    "output/row_audit.csv": null,
+    "output/conflicts.json": {
+      "type": "object",
+      "description": "Conflict report for one successful reconciliation run.",
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "description": "Output schema version.",
+          "enum": [
+            "1"
+          ]
+        },
+        "row_count": {
+          "type": "integer",
+          "description": "Number of input data rows across all snapshots.",
+          "minimum": 0
+        },
+        "conflict_count": {
+          "type": "integer",
+          "description": "Number of conflict objects in conflicts.",
+          "minimum": 0
+        },
+        "conflicts": {
+          "type": "array",
+          "description": "Deterministically ordered conflict records.",
+          "items": {
+            "type": "object",
+            "description": "One recorded ambiguity, invalid identifier, or metadata conflict.",
+            "properties": {
+              "conflict_id": {
+                "type": "string",
+                "description": "Stable identifier such as C000001."
+              },
+              "reason": {
+                "type": "string",
+                "description": "Conflict category.",
+                "enum": [
+                  "ambiguous_pseudonym",
+                  "conflicting_metadata",
+                  "conflicting_stable_identifiers",
+                  "invalid_identifier",
+                  "missing_stable_identifier"
+                ]
+              },
+              "row_refs": {
+                "type": "array",
+                "description": "Affected snapshot/row references.",
+                "items": {
+                  "type": "string",
+                  "description": "A reference in snapshot_id/row_id form."
+                },
+                "minItems": 1
+              },
+              "evidence": {
+                "type": "array",
+                "description": "Normalized fields and row references supporting the conflict.",
+                "items": {
+                  "type": "object",
+                  "description": "One evidence item.",
+                  "properties": {
+                    "field": {
+                      "type": "string",
+                      "description": "Identifier or metadata field involved.",
+                      "enum": [
+                        "imsi",
+                        "line_number",
+                        "pseudonym",
+                        "metadata"
+                      ]
+                    },
+                    "value": {
+                      "type": "string",
+                      "description": "The normalized value, or an empty string when the evidence is absence of a stable identifier."
+                    },
+                    "row_refs": {
+                      "type": "array",
+                      "description": "Rows exhibiting this evidence.",
+                      "items": {
+                        "type": "string",
+                        "description": "A reference in snapshot_id/row_id form."
+                      },
+                      "minItems": 1
+                    }
+                  },
+                  "required": [
+                    "field",
+                    "value",
+                    "row_refs"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 1
+              }
+            },
+            "required": [
+              "conflict_id",
+              "reason",
+              "row_refs",
+              "evidence"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 0
+        }
+      },
+      "required": [
+        "schema_version",
+        "row_count",
+        "conflict_count",
+        "conflicts"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

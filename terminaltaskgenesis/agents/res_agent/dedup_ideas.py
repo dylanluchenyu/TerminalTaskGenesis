@@ -4,15 +4,6 @@ from functools import lru_cache
 from pathlib import Path
 
 
-def concatenate_idea(idea):
-    """Keep cited evidence out of the text used for idea comparison."""
-    output = "Problem: " + idea["problem"].strip() + "\n"
-    output += "Initial state: " + idea["initial_state"].strip() + "\n"
-    output += "Operation: " + idea["operation"].strip() + "\n"
-    output += "Outcome: " + idea["outcome"].strip()
-    return output
-
-
 @lru_cache(maxsize=1)
 def _encoder(directory):
     if directory and not Path(directory).is_dir():
@@ -33,8 +24,8 @@ def _encoder(directory):
 def cosine_similarity(directory, all_ideas):
     """Port of the upstream MiniLM encoding and pairwise comparison."""
     model = _encoder(directory)
-    operations = [text.partition("\nOperation: ")[2] or text for text in all_ideas]
-    embeddings = model.encode(operations, show_progress_bar=False)
+    texts = [f"{idea['operation'].strip()}\nOutcome: {idea['outcome'].strip()}" for idea in all_ideas]
+    embeddings = model.encode(texts, show_progress_bar=False)
     similarity_matrix = model.similarity(embeddings, embeddings)
     similarity_matrix.fill_diagonal_(0)
     return similarity_matrix.tolist()

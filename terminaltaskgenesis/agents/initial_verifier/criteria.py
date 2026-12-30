@@ -1,8 +1,9 @@
 """Names and keyword arguments of RewardKit's binary, data-only criteria."""
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from ...protocols.schemas import TEXT, choice, contract, obj, optional, validate
+from ...harness.invocation import resolve_case
+from ...protocols.schemas import TEXT, choice, obj
 
 # A Path denotes a workspace-relative JSON string. Worker owns command execution.
 SCALAR = (str, bool, int, float, type(None))
@@ -29,14 +30,13 @@ def arg_types(kind):
     return kind if isinstance(kind, tuple) else (kind,)
 
 
-def builtin_schema(path, *, bound=False):
+def builtin_schema(path):
     choices = []
     for function, fields in BUILTINS.items():
         args = {}
         for field, kind in fields.items():
             if kind is Path:
-                if not bound or field != primary_path(function):
-                    args[field] = path
+                args[field] = path
             else:
                 types = [JSON_TYPES[t] for t in arg_types(kind) if t is not int or float not in arg_types(kind)]
                 args[field] = {"type": types[0]} if len(types) == 1 else {"anyOf": [{"type": t} for t in types]}
@@ -44,38 +44,69 @@ def builtin_schema(path, *, bound=False):
     return choices
 
 
-def custom(*, scoped=False):
-    fields = dict(type=choice(["custom"]), source=dict(TEXT, examples=["return measure(workspace)"]))
-    if scoped:
-        return optional(obj(**fields, output_scope=choice(["criterion"])), "output_scope")
-    return obj(**fields)
+def custom():
+    return obj(type=choice(["custom"]), source=TEXT)
 
 
-def validate_check(check, numeric=False, *, scoped=False):
-    """Check a fully bound criterion before embedding its arguments in Python."""
-    if numeric or (isinstance(check, dict) and check.get("type") == "custom"):
-        validate(custom(scoped=scoped), check)
-    else:
-        path = contract("plan_agent")["$defs"]["path"]
-        validate({"anyOf": builtin_schema(path)}, check)
+def validate_cases(entry, task, workspace):
+    """Resolve only declared references. A test path is local to one execution."""
+    files = set(workspace["files"])
+    directories = set(workspace["directories"])
+    for role in ("initial_state", "deliverables"):
+        for name, spec in task[role].items():
+            (files if spec["type"] == "file" else directories).add(name)
+    roots = {PurePosixPath(p) for p in directories}
+    tree = files | directories
+    tree.update(str(p) for name in tuple(tree) for p in PurePosixPath(name).parents if p.parts)
+    fixtures = entry["fixtures"]
+    if entry["check"]["type"] == "builtin" and (entry["cases"] or fixtures):
+        raise ValueError("A builtin takes no execution cases or private fixtures")
 
+    def parents(name):
+        return {str(p) for p in PurePosixPath(name).parents if p.parts}
 
-def primary_path(function):
-    """The registry lists RewardKit's subject before any comparison path."""
-    return next(k for k, kind in BUILTINS[function].items() if kind is Path)
+    for path in fixtures:
+        if parents(path).intersection(fixtures):
+            raise ValueError(f"Fixture file cannot be a parent of {path!r}")
 
+    if "invocation" in task:
+        compiled = {}
+        for case_id, case in entry["cases"].items():
+            try:
+                compiled[case_id] = resolve_case(task, case, fixtures)
+            except ValueError as exc:
+                raise ValueError(f"{case_id}: {exc}") from exc
+        return compiled
 
-def bind_paths(checks, task):
-    """Supply file targets from Planning, leaving directory member selection explicit."""
-    result = dict(checks)
-    for key, check in checks.items():
-        if check["type"] != "builtin":
-            continue
-        path = task["success_criteria"][key]["artifact"]
-        field = primary_path(check["function"])
-        args = check["args"]
-        if task["deliverables"][path]["type"] == "file":
-            result[key] = dict(check, args={field: path, **args})
-        elif args[field] != path and Path(path) not in Path(args[field]).parents:
-            raise ValueError(f"{key} must check a path within {path!r}")
-    return result
+    for case_id, case in entry["cases"].items():
+        args = [x for x in case.get("argv", ()) if isinstance(x, dict)]
+        implicit = case.get("implicit_files", ())
+        outputs, staged = {}, set()
+        for ref in implicit:
+            if ref in args:
+                raise ValueError(f"{case_id}: already in argv: {ref}")
+        for ref in [*args, *implicit]:
+            if "workspace" in ref:
+                path = ref["workspace"]
+                if path not in tree and roots.isdisjoint(PurePosixPath(path).parents):
+                    raise ValueError(f"{case_id}: undeclared workspace path {path!r}")
+            elif "fixture" in ref:
+                path = ref["fixture"]
+                if path not in fixtures:
+                    raise ValueError(f"{case_id}: missing local fixture {path!r}")
+                if path in tree or parents(path) & files:
+                    raise ValueError(f"{case_id}: fixture conflicts with workspace at {path!r}")
+                staged.add(path)
+            else:
+                name = ref["output"]
+                path = ref.get("path", name)
+                binding = (path, ref.get("raw", False))
+                if outputs.setdefault(name, binding) != binding:
+                    raise ValueError(f"{case_id}: conflicting bindings for {name!r}")
+        paths = {path for path, raw in outputs.values()}
+        if len(paths) != len(outputs):
+            raise ValueError(f"{case_id}: distinct output keys cannot share a path")
+        for path in paths:
+            if path in staged or path in tree - files or parents(path) & (files | staged | paths):
+                raise ValueError(f"{case_id}: conflicting output path {path!r}")
+    return entry["cases"]

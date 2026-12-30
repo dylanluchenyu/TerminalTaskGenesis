@@ -7,11 +7,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from test_agent_protocol import repair_requests
 from test_pipeline import (
-    Author, FixtureRuntime, directory_spec, disputes, expected_prompt, file_spec, offline_requests, verifier_repair,
+    Author, FixtureRuntime, directory_spec, disputes, expected_prompt, file_spec, offline_requests, review_decisions,
 )
 
-from terminaltaskgenesis.agents.evaluation_refinement.prompts import REPAIR
+from terminaltaskgenesis.agents.evaluation_refinement.prompts import REPAIR, REVIEW as RECHECK
 from terminaltaskgenesis.agents.initial_verifier.prompts import WRITE
 from terminaltaskgenesis.agents.plan_agent import public_condition
 from terminaltaskgenesis.agents.plan_agent.prompts import PLAN
@@ -36,7 +37,7 @@ class Bound(Author):
         self.solve = "wc -l < in/queue | awk '{print $1+7}' > delay.txt"
         self.other = "printf '%.2f\\n' 10 > delay.txt"
         self.wrong = "echo 14 > delay.txt"
-        self.probes = {"delay": 'cat "$1"'}
+        self.probes = {"delay": 'test -f "$SUBMISSION/delay.txt" || exit 4; cat "$SUBMISSION/delay.txt"'}
         self.references = {}
         self.fixture = {}
         self.initial = {"delay": "test -f delay.txt && grep -Eq '^[0-9]+$' delay.txt && cut -c1 delay.txt"}
@@ -78,7 +79,7 @@ class MeasurementTests(unittest.TestCase):
         return pipeline.run(retries, until=until)
 
     def test_instruction_spells_out_the_effective_numeric_limits(self):
-        rule = dict(text="Delay in seconds", artifact="delay.txt", reference=1.5)
+        rule = dict(text="Delay in seconds", reference=1.5)
         for op, tol, condition in [
             ("le", 0, "value <= 1.5"),
             ("ge", 0.1, "value >= 1.4"),
@@ -122,10 +123,12 @@ class MeasurementTests(unittest.TestCase):
                 return super().build(folder, log, fresh)
 
         result = self.generate(runtime=WrongCutoff())
-        self.assertEqual(result["history"][0]["target"], "refinement")
+        self.assertEqual(result["result"], "exported", result)
         review, = [i for k, i in self.author.calls if k == "judge"]
-        self.assertFalse(review["acceptance"]["passed"])
-        self.assertEqual(review["evaluation"]["status"], "failed")
+        self.assertTrue(review["acceptance"]["passed"])
+        self.assertEqual(review["evaluation"]["status"], "complete")
+        self.assertEqual(review["evaluation"]["version"], 0)
+        self.assertTrue(review["evaluation"]["errors"])
         self.assertEqual(review["verifier"], self.ctx.initial.files)
         bad = [e for e in self.ctx.history if e["action"] == "boundary_check"
                and e["exit_code"] != e["expected_exit"]]
@@ -133,9 +136,14 @@ class MeasurementTests(unittest.TestCase):
         self.assertTrue(all(e["rule"] == "delay" and e["value"] == "10.26" for e in bad))
         self.assertEqual(self.ctx.grader.files, self.ctx.initial.files)
         history = json.loads((self.ctx.folder / "refinement.json").read_text())["history"]
-        self.assertEqual([item["decision"] for item in history], ["invalid"] * self.ctx.refinement_rounds)
-        self.assertEqual(json.loads((self.ctx.initial.folder / "limits.json").read_text())["delay"], [None, "10.25"])
-        self.assertFalse((self.out / "exported").exists())
+        self.assertEqual(len(history), self.ctx.refinement_rounds)
+        for item in history:
+            self.assertEqual(item["accepted"], [])
+            self.assertIn("delay", item["rejected"])
+        for folder in (self.ctx.initial.folder, self.ctx.grader.folder):
+            self.assertEqual(json.loads((folder / "limits.json").read_text())["delay"], [None, "10.25"])
+        active = json.loads((self.out / "exported/tests/cases.json").read_text())
+        self.assertEqual(active["delay"]["sample"]["shell"], self.author.initial["delay"])
 
     def test_verifier_only_repair_through_model_transport(self):
         # Exercise real request rendering and parsing, replacing the HTTP service only.
@@ -148,19 +156,22 @@ class MeasurementTests(unittest.TestCase):
             expected = "reader" if role == "mutation" else "writer"
             system, task = body["messages"]
             self.assertEqual([system["role"], task["role"]], ["system", "user"])
-            if role == "judge":
-                native = response_schema(role, json.loads(task["content"]))
-                wire, rendered = prepare(native, REVIEW)
+            inputs = json.loads(task["content"])
+            bases = {"planning": PLAN, "verifier": WRITE, "solution_judge": SOLUTION_JUDGE, "judge": REVIEW}
+            if role == "refinement":
+                bases[role] = {"review": RECHECK, "repair": REPAIR}[inputs["phase"]]
+            if role in bases:
+                wire, rendered = prepare(response_schema(role, inputs), bases[role])
                 self.assertEqual(body["response_format"]["json_schema"]["schema"], wire)
                 self.assertTrue(system["content"].endswith(rendered))
             else:
                 for section in ("# Role", "# Inputs", "# Workflow", "# Hard Requirements"):
                     self.assertIn(section, system["content"])
-            self.assertNotIn("delay.txt", system["content"])
+            # Only the generated format may carry the task's public, dynamic reference enum.
+            self.assertNotIn("delay.txt", system["content"].partition("# Return Format")[0])
             self.assertEqual(system["content"].count("# Return Format"), 1)
             self.assertEqual(body["response_format"]["type"], "json_schema")
             self.assertIs(body["response_format"]["json_schema"]["strict"], True)
-            inputs = json.loads(task["content"])
             if role == "solution_judge":
                 self.assertNotIn("judge_id", inputs)
                 self.assertNotIn("replay_dir", inputs)
@@ -181,13 +192,14 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(result["result"], "exported", result)
         roles = [k for k, _ in self.author.calls]
         self.assertEqual(roles.count("mutation"), 1)
-        self.assertEqual(roles.count("solution_judge"), 2 * 3 * len(self.ctx.collection))
-        self.assertEqual(sum(e["action"] == "judge_result" for e in self.ctx.history), 3 * len(self.ctx.collection))
+        reviewed = sum(not case.precheck for case in self.ctx.collection)
+        self.assertEqual(roles.count("solution_judge"), 2 * 3 * reviewed)
+        self.assertEqual(sum(e["action"] == "judge_result" for e in self.ctx.history), 3 * reviewed)
         # Different submissions may finish out of order. Compare every blind first request.
         starts = []
         for calls in judge_messages.values():
             first = [m for m in calls if not json.loads(m[1]["content"])["experiments"]]
-            self.assertEqual(len(first), len(self.ctx.collection))
+            self.assertEqual(len(first), reviewed)
             self.assertEqual(len(calls), 2 * len(first))
             starts.append(first)
         self.assertCountEqual(starts[0], starts[1])
@@ -226,9 +238,11 @@ class MeasurementTests(unittest.TestCase):
             [by_id[name].judge_results[0]["experiments"][0]["probe"]["output"] for name in names],
             ["10\n", "10.00\n", "14\n"],
         )
-        revisions = [p for k, p in self.author.prompts if k == "refinement"]
-        self.assertEqual(len(revisions), 1)
-        self.assertIn(REPAIR, revisions[0])
+        review_input, repair_input = [i for k, i in self.author.calls if k == "refinement"]
+        self.assertEqual((review_input["phase"], repair_input["phase"]), ("review", "repair"))
+        self.assertNotIn("requests", review_input)
+        self.assertNotIn("errors", repair_input)
+        self.assertEqual(set(repair_input["requests"]), {"delay"})
         history = json.loads((folder / "refinement.json").read_text())["history"]
         (iteration,) = history
         self.assertEqual(iteration["decision"], "advanced")
@@ -236,21 +250,30 @@ class MeasurementTests(unittest.TestCase):
                          {"false_positive", "false_negative"})
         self.assertFalse(iteration["errors_after"])
         self.assertEqual(iteration["label_updates"], [])
-        self.assertEqual(iteration["patch"]["checks"]["delay"]["source"], self.author.checks["delay"])
+        self.assertEqual(iteration["accepted"], ["delay"])
+        self.assertEqual(iteration["patch"]["delay"]["cases"]["sample"]["shell"], self.author.checks["delay"])
+        self.assertEqual(self.ctx.grader.files["checks"]["delay"], iteration["patch"]["delay"])
+        self.assertEqual(self.ctx.grader.files["checks"]["delay"]["fixtures"], {})
         decisions = iteration["decisions"]
-        repair_input, = [i for k, i in self.author.calls if k == "refinement"]
+        group = repair_input["requests"]["delay"]
+        self.assertEqual(len(group["problems"]), len(decisions))
+        self.assertEqual({item["solution_id"]: item["expected"] for item in group["confirmed"]},
+                         {d["solution_id"]: after[d["solution_id"]]["expected"]["delay"] for d in decisions})
         self.assertEqual(len(decisions), len(iteration["errors_before"]))
         self.assertEqual({d["outcome"] for d in decisions}, {"reproduced", "not_reproduced"})
         for decision in decisions:
             self.assertEqual(decision["criterion_id"], "delay")
             self.assertTrue(decision["reason"] and decision["evidence_ids"])
             name = decision["solution_id"]
-            error, = [e for e in repair_input["errors"] if e["solution_id"] == name]
+            error, = [e for e in review_input["errors"] if e["solution_id"] == name]
+            self.assertEqual(error["fail_source"], "judge" if error["expected"] == FAIL else "verifier")
+            self.assertTrue(error["claim"])
             self.assertTrue(set(decision["evidence_ids"]) <= set(error["evidence_ids"]))
-            self.assertIn(before[name]["evidence_id"], error["evidence_ids"])
+            self.assertNotIn(before[name]["evidence_id"], error["evidence_ids"])
+            self.assertIn(f"{name}/execution", error["evidence_ids"])
             self.assertIn(f"{name}/judge-1/probe-1", error["evidence_ids"])
-        initial = json.loads((folder / "initial/criteria/checks.py").read_text())
-        self.assertEqual(initial["checks"]["delay"], self.author.initial["delay"])
+        initial = json.loads((folder / "initial/cases.json").read_text())
+        self.assertEqual(initial["delay"]["sample"]["shell"], self.author.initial["delay"])
         self.assertEqual(json.loads((folder / "initial/limits.json").read_text())["delay"], [None, "10.25"])
         self.assertEqual(
             (folder / "instruction.md").read_text(), (self.out / "exported/instruction.md").read_text()
@@ -274,17 +297,21 @@ class MeasurementTests(unittest.TestCase):
         verifier = next(i for k, i in self.author.calls if k == "verifier")
         self.assertEqual(set(verifier["workspace"]), {"files", "directories", "base_image", "install"})
         review = next(i for k, i in self.author.calls if k == "judge")
-        for inputs in (verifier, repair_input, review):
+        for inputs in (verifier, review_input, repair_input, review):
             self.assertEqual(inputs["task_instruction"], self.ctx.plan["task_instruction"])
             self.assertNotIn("instruction", inputs)
             self.assertNotIn("plan", inputs)
+        self.assertEqual(review_input["verifier"], self.ctx.initial.files)
         self.assertEqual(repair_input["verifier"], self.ctx.initial.files)
         self.assertEqual(review["verifier"], self.ctx.grader.files)
         self.assertEqual(set(review["verifier"]["checks"]), set(self.ctx.criteria))
         explanation = (self.out / "exported/README.md").read_text()
         self.assertIn(public_condition(self.ctx.criteria["delay"]), explanation)
-        self.assertIn(self.author.checks["delay"], explanation)
-        self.assertNotIn(self.author.initial["delay"], explanation)
+        self.assertIn("tests/cases.json", explanation)
+        self.assertIn(self.ctx.grader.files["checks"]["delay"]["check"]["source"], explanation)
+        active = json.loads((self.out / "exported/tests/cases.json").read_text())
+        self.assertEqual(active["delay"]["sample"]["shell"], self.author.checks["delay"])
+        self.assertNotEqual(active, initial)
         self.assertNotIn("audit", [role for role, _ in self.author.calls])
 
     def test_equivalent_parameter_edit_is_retained_with_mutation_provenance(self):
@@ -325,62 +352,53 @@ class MeasurementTests(unittest.TestCase):
         write_files(ctx.folder / "artifacts", submission)
         return ctx
 
-    def test_runtime_probe_uses_the_producer_and_a_pristine_baseline(self):
-        rule = dict(artifact="out file", operator="eq", text="Reproduce the initial result.", baseline="out file")
+    def test_runtime_probe_explicitly_runs_the_producer_against_pristine_inputs(self):
+        rule = dict(text="Reproduce the initial result.")
         ctx = self.probe_context(rule, {"out file": "42\n"}, {"run": "echo 42 > 'out file'"})
         task = ctx.plan["task_instruction"]
         task["runtime_outputs"] = {"out file": dict(file_spec("Rebuilt result"), producer="run")}
         root = ctx.folder / "artifacts"
         request = dict(
-            script="""test "$1" = "$SUBMISSION/run"
-test -f "$1"
+            script="""test "$#" -eq 0
+test -f "$SUBMISSION/run"
 clear_outputs 'out file'
 test ! -e 'out file'
-sh "$1"
+sh "$SUBMISSION/run"
 cat 'out file'""",
             reference="""test ! -e run
 cat 'out file'""",
         )
         record = experiment(ctx, ctx.image, root, "judge", 1, "item", request)
-        self.assertEqual(record["artifact"], "out file")
-        self.assertEqual(record["handoff"], "run")
-        self.assertTrue(record["present"])
+        self.assertEqual(set(record), {"id", "rule", "script", "probe", "reference_script", "reference"})
+        self.assertEqual(record["script"], request["script"])
         self.assertEqual(record["probe"], {"exit_code": 0, "output": "42\n"})
         self.assertEqual(record["probe"], record["reference"])
         self.assertFalse((root / "out file").exists())
         (root / "run").unlink()
         missing = experiment(ctx, ctx.image, root, "judge", 2, "item", request)
-        self.assertFalse(missing["present"])
         self.assertNotEqual(missing["probe"]["exit_code"], 0)
 
-    def test_overlapping_target_uses_the_declared_phase(self):
+    def test_one_probe_compares_original_submission_and_regeneration_at_the_same_path(self):
         from terminaltaskgenesis.agents.plan_agent import validate_instruction
-        from terminaltaskgenesis.harness.core import Problem
 
-        rule = dict(artifact="result", text="Produce the required text.", operator="eq", reference="initial")
-        ctx = self.probe_context(rule, {}, {"run": "printf final > result", "result": "initial"})
+        ctx = self.probe_context(
+            {"text": "Regenerate the report from the submitted result."},
+            {"result": "starter"}, {"run": "printf final > result", "result": "submitted"},
+        )
         task = ctx.plan["task_instruction"]
         task["runtime_outputs"] = {"result": dict(file_spec("New result"), producer="run")}
-        with self.assertRaises(Problem):
-            validate_instruction(task)
+        validate_instruction(task)
         root = ctx.folder / "artifacts"
-        for phase, handoff, expected, script in (
-            ("handoff", "result", "initial", 'cat "$1"'),
-            ("runtime", "run", "final", 'test -f "$1"; clear_outputs result; sh "$1"; cat result'),
-        ):
-            with self.subTest(phase=phase):
-                rule.update(phase=phase, reference=expected)
-                validate_instruction(task)
-                record = experiment(ctx, ctx.image, root, "judge", 1, "item", dict(script=script))
-                self.assertEqual(record["artifact"], "result")
-                self.assertEqual(record["handoff"], handoff)
-                self.assertEqual(record["probe"], {"exit_code": 0, "output": expected})
-                self.assertEqual((root / "result").read_text(), "initial")
+        record = experiment(ctx, ctx.image, root, "judge", 1, "item", dict(
+            script='clear_outputs result; sh run; cat "$SUBMISSION/result" result', reference="cat result"))
+        self.assertEqual(record["probe"], {"exit_code": 0, "output": "submittedfinal"})
+        self.assertEqual(record["reference"], {"exit_code": 0, "output": "starter"})
+        self.assertEqual((root / "result").read_text(), "submitted")
 
     def test_multifile_probe_keeps_the_submitted_dependencies_isolated_from_pristine_inputs(self):
         from terminaltaskgenesis.harness.core import digest
 
-        rule = {"artifact": "launch", "operator": "eq", "text": "Reproduce the input."}
+        rule = {"text": "Reproduce the input."}
         files = {"in": "42\n", "tool": "echo starter"}
         submitted = {"launch": "sh tool > result", "tool": "cat in 'my config'", "my config": "extra\n",
                      "result": "stale\n"}
@@ -388,7 +406,7 @@ cat 'out file'""",
         artifacts = ctx.folder / "artifacts"
         original = digest(artifacts)
         request = dict(
-            script="""test -f "$1"
+            script="""test -f "$SUBMISSION/launch"
 clear_outputs result
 test ! -e result
 sh launch
@@ -404,12 +422,11 @@ cat in""",
         self.assertEqual(digest(artifacts), original)
         (artifacts / "tool").unlink()
         missing = experiment(ctx, ctx.image, artifacts, "judge", 2, "item", request)
-        self.assertTrue(missing["present"])
         self.assertNotEqual(missing["probe"]["exit_code"], 0)
-        rule["artifact"] = "tool"
-        missing = experiment(ctx, ctx.image, artifacts, "judge", 3, "item", request)
-        self.assertFalse(missing["present"])
-        self.assertNotEqual(missing["probe"]["exit_code"], 0)
+        absence = experiment(ctx, ctx.image, artifacts, "judge", 3, "item", dict(
+            script='test ! -e "$SUBMISSION/tool"; test ! -e tool', reference="test -f tool"))
+        self.assertEqual(absence["probe"]["exit_code"], 0)
+        self.assertEqual(absence["reference"]["exit_code"], 0)
 
     def test_submission_identity_includes_empty_directories_and_executable_mode(self):
         from terminaltaskgenesis.harness.core import Submission, digest
@@ -451,7 +468,7 @@ cat in""",
             self.assertIn("bundle/out", ctx.deliverables)
 
     def test_review_fields_are_typed_and_scoped_to_available_evidence(self):
-        inputs = dict(task_instruction={"success_criteria": {"item": {}}},
+        inputs = dict(task_instruction={"success_criteria": {"item": {"text": "Report status."}}},
                       experiments=[dict(rule="item", id="probe-1")], remaining=0)
         schema = response_schema("solution_judge", inputs)
         valid = dict(criterion_id="item", status=FAIL, reason="measured a difference", evidence_ids=["probe-1"])
@@ -461,31 +478,42 @@ cat in""",
             with self.subTest(update=update), self.assertRaises(ValueError):
                 validate(schema, {"results": [dict(valid, **update)]})
         validate(schema, {"results": [dict(valid, status=UNKNOWN, reason="inconclusive", evidence_ids=[])]})
+        inputs["task_instruction"]["success_criteria"]["other"] = {"text": "Compare both files."}
+        inputs["experiments"].append(dict(rule="other", id="probe-2"))
+        schema = response_schema("solution_judge", inputs)
+        other = dict(valid, criterion_id="other", evidence_ids=["probe-2"])
+        validate(schema, {"results": [valid, other]})
+        with self.assertRaises(ValueError):
+            validate(schema, {"results": [dict(valid, evidence_ids=["probe-2"]), other]})
 
     def test_model_outputs_must_select_one_response_shape(self):
         from terminaltaskgenesis.protocols.schemas import validate_response
         from terminaltaskgenesis.protocols.return_format import examples
 
-        suite = dict(checks={"item": dict(type="custom", source="return True")}, helpers="", fixtures={})
-        grading = dict(task_instruction={"success_criteria": {"item": {"operator": "eq"}}})
+        suite = dict(checks={"item": dict(
+            cases=dict(probe=dict(shell="printf x")), fixtures={},
+            check=dict(type="custom", source="return results['probe'].stdout == b'x'"),
+        )})
+        grading = dict(task_instruction={"success_criteria": {"item": {"text": "Check the result."}}})
         inputs = {
             "verifier": grading,
-            "refinement": dict(grading, errors=disputes(["item"])),
+            "refinement": dict(grading, phase="repair", requests=repair_requests(["item"])),
             "solution_judge": dict(grading, experiments=[], remaining=1),
             "material_score": dict(sources=[{"id": "S1"}]),
             "research": dict(sources=[{"id": "S1"}], ideas_n=1),
+            "search": dict(past_queries=[], communities={}, sites=[]),
         }
-        patch_value = verifier_repair(suite["checks"], inputs["refinement"]["errors"])
+        patch_value = dict(checks=suite["checks"])
         validate_response("refinement", patch_value, inputs["refinement"])
         for role, reply in [
             ("refinement", dict(patch_value, label="PASS")),
             ("environment", {"needs_planning": "Which input?", "files": {}}),
             ("environment", {"base_image": "image", "install": "", "files": {}, "smoke": ":", "materials": {}}),
             ("solution_judge", {"run": {"item": {"script": ":"}}, "results": []}),
-            ("solution", {"script": ":", "done": True, "needs_planning": "Which units?"}),
+            ("solution", {"shell_command": ":", "done": True, "needs_planning": "Which units?"}),
             ("material_score", {"scores": {}, "sources": []}),
             ("research", {"ideas": [], "missing": "Y"}),
-            ("search", {"query": "term", "sources": []}),
+            ("search", {"searches": [{"channel": "github", "query": "term"}], "sources": []}),
             ("research", {"task_idea": "X", "materials": []}),
             ("planning", {"task_instruction": {}}),
             ("planning", dict(examples(response_schema("planning", {}))[0], checks={})),
@@ -500,7 +528,6 @@ cat in""",
             *[
                 (role, {k: v for k, v in response.items() if k != missing})
                 for role, response in (("verifier", suite), ("refinement", patch_value)) for missing in response
-                if missing != "verifier_patch"
             ],
         ]:
             with self.subTest(role=role, reply=reply), self.assertRaisesRegex(ValueError, role):
@@ -514,11 +541,11 @@ cat in""",
         self.assertTrue(shell_script(r"printf '\0'"))
 
     def test_optional_reference_command_runs_only_when_requested(self):
-        ctx = self.probe_context({"artifact": "data"}, {"source": "a"}, {"data": "a"})
+        ctx = self.probe_context({"text": "Copy the input."}, {"source": "a"}, {"data": "a"})
         root = ctx.folder / "artifacts"
-        request = {"script": 'cat "$1"'}
+        request = {"script": 'cat "$SUBMISSION/data"'}
         observation = experiment(ctx, ctx.image, root, "probe", 1, "item", request)
-        self.assertNotIn("reference", observation)
+        self.assertEqual(set(observation), {"id", "rule", "script", "probe"})
         self.assertEqual(observation["probe"], {"exit_code": 0, "output": "a"})
         separate = experiment(ctx, ctx.image, root, "probe", 2, "item",
                               dict(request, reference="test ! -e data; cat source"))
@@ -526,23 +553,107 @@ cat in""",
         self.assertNotEqual(observation["id"], separate["id"])
 
     def test_probe_schema_rejects_bad_commands_before_execution(self):
-        inputs = dict(task_instruction={"success_criteria": {"item": {}}}, experiments=[], remaining=1)
+        inputs = dict(task_instruction={"success_criteria": {"item": {"text": "Report status."}}}, experiments=[], remaining=1)
         schema = response_schema("solution_judge", inputs)
         for request in ({"script": "cat", "reference": "echo \0"},
                         {"script": "echo \0", "reference": "cat"},
                         {"script": "cat", "reference": "cat", "expected": "a"}):
             with self.subTest(request=request), self.assertRaises(ValueError):
                 validate(schema, {"run": {"item": request}})
-        for command in ({"script": 'cat "$1"'}, {"script": 'cat "$1"', "reference": "cat source"}):
+        for command in ({"script": "printf ready; exit 3"},
+                        {"script": 'cat "$SUBMISSION/a" "$SUBMISSION/b"', "reference": "cat source"}):
             reply = {"run": {"item": command}}
             self.assertEqual(decode(encode(reply, schema), schema), reply)
 
+    def test_invocation_probes_bind_only_public_slots_for_both_reviewers(self):
+        from terminaltaskgenesis.agents.evaluation_refinement.schema import check_reply as review_check
+        from terminaltaskgenesis.agents.sol_agent.schema import check_reply as judge_check
+        from terminaltaskgenesis.protocols.schemas import InvalidResponse
+
+        ctx = self.probe_context({"text": "Read input."}, {"data": "x"}, {"tool": "cat data"})
+        task = ctx.plan["task_instruction"]
+        task["invocation"] = {"argv": ["sh", {"deliverable": "tool"},
+                                       {"input_file": "data", "replaceable": True},
+                                       {"parameter": "mode", "choices": ["a", "b"], "default": "a"}]}
+        command = dict(case={"args": {"data": {"fixture": "test"}, "mode": "b"}}, fixtures={"test": "y"})
+        for role, prompt in (("solution_judge", SOLUTION_JUDGE), ("refinement", RECHECK)):
+            inputs = dict(task_instruction=task, experiments=[], remaining=1)
+            if role == "solution_judge":
+                def reply(request):
+                    return {"run": {"item": request}}
+
+                def check(response):
+                    judge_check(role, inputs, response)
+            else:
+                inputs.update(phase="review", errors=disputes(["item"]))
+
+                def reply(request):
+                    return {"run": [dict(request, solution_id="solution-001", criterion_id="item")]}
+
+                def check(response):
+                    review_check(inputs, response)
+            schema = response_schema(role, inputs)
+            wire, _ = prepare(schema, prompt)
+            for request in (command, dict(case={}, fixtures={})):
+                encoded = encode(reply(request), schema)
+                validate(wire, encoded)
+                self.assertEqual(decode(encoded, schema), reply(request))
+                check(reply(request))
+            for invalid in (dict(script="echo bypass"), dict(command, script=":"), dict(command, case={"argv": ["a"]}),
+                            dict(command, case={"shell": "x"}), dict(command, case={"stdin": "x"}),
+                            dict(command, case={"args": {"data": {"path": "elsewhere"}}}),
+                            dict(command, case={"args": {"mode": "c"}})):
+                with self.subTest(role=role, invalid=invalid), self.assertRaises(InvalidResponse):
+                    validate(schema, reply(invalid))
+            with self.assertRaises(InvalidResponse) as caught:
+                check(reply(dict(command, fixtures={})))
+            self.assertEqual(caught.exception.feedback["kind"], "reference")
+            self.assertIn("test", caught.exception.feedback["expected"])
+
+    def test_invocation_probe_preserves_exit_files_literal_values_and_reference_isolation(self):
+        from terminaltaskgenesis.agents.sol_agent.schema import PROBE
+
+        source = 'cat "$1" - > "$2"; printf "%s" "$3"; printf rejected >&2; exit 7'
+        ctx = self.probe_context({"text": "Copy input."}, {"in": "initial"}, {"tool": source})
+        task = ctx.plan["task_instruction"]
+        task["runtime_outputs"] = {"report": dict(file_spec("Copy"), producer="tool")}
+        task["invocation"] = {"stdin": True, "argv": [
+            "sh", {"deliverable": "tool"}, {"input_file": "in", "replaceable": True, "variable": True},
+            {"output_file": "report", "variable": True}, {"parameter": "mode", "default": "a"}]}
+        value = "quoted '$(exit 8)'\\n\n"
+        path = "out file; exit 5"
+        request = dict(case=dict(args={"in": dict(path="nested/in file", fixture="sample"),
+                                       "report": path, "mode": value}, stdin="tail"),
+                       fixtures={"sample": value}, reference="test ! -e tool; cat in")
+        record = experiment(ctx, ctx.image, ctx.folder / "artifacts", "probe", 1, "item", request)
+        validate(PROBE, record)
+        self.assertEqual(record["probe"], dict(exit_code=7, stdout=value, stderr="rejected"))
+        self.assertEqual(record["output_paths"], {"report": path})
+        self.assertEqual(set(record["outputs"]), {path})
+        self.assertEqual(record["outputs"][path]["preview"], value + "tail")
+        self.assertEqual(record["reference"], dict(exit_code=0, output="initial"))
+        self.assertEqual((ctx.folder / "artifacts/tool").read_text(), source)
+
+    def test_invocation_probe_resets_private_directories_and_relocates_originals(self):
+        ctx = self.probe_context({"text": "Read directory."}, {"data/original": "original"},
+                                 {"tool": 'cat "$1"/*'})
+        task = ctx.plan["task_instruction"]
+        task["initial_state"] = {"data": directory_spec("Data")}
+        task["invocation"] = {"argv": ["sh", {"deliverable": "tool"},
+                                       {"input_dir": "data", "replaceable": True, "variable": True}]}
+        for n, (change, expected) in enumerate((({"fixture": "new"}, "private"),
+                                                 ({"path": "other/dir"}, "original")), 1):
+            request = dict(case={"args": {"data": change}}, fixtures={"new/other": "private"})
+            record = experiment(ctx, ctx.image, ctx.folder / "artifacts", "probe", n, "item", request)
+            self.assertEqual(record["probe"], dict(exit_code=0, stdout=expected, stderr=""))
+            self.assertEqual(record["outputs"], {})
+
     def test_probe_keeps_arbitrary_text_and_failed_exit_separate(self):
-        ctx = self.probe_context({"artifact": "data", "reference": "test"}, {}, {"data": "a"})
+        ctx = self.probe_context({"text": "Check stdout and exit status."}, {}, {"data": "a"})
         for code, output in ((2, "syntax error\nTTG_VALUE\n"), (0, "diagnostic\nTTG_VALUE\ntest"),
                              (0, "truncated data"), (1, "PASS")):
             with self.subTest(code=code, output=output):
-                request = {"script": f"printf '%s' '{output}'; exit {code}"}
+                request = {"script": f"""test "$#" -eq 0; printf '%s' '{output}'; exit {code}"""}
                 record = experiment(ctx, ctx.image, ctx.folder / "artifacts", "probe", 1, "item", request)
                 self.assertEqual(record["probe"], {"exit_code": code, "output": output})
                 self.assertNotIn("status", record)
@@ -554,35 +665,33 @@ cat in""",
         proposal = examples(schema)[0]
         task = proposal["task_instruction"]
         task["success_criteria"] = {
-            "literal": dict(artifact="counts.json", text="Exact result", operator="eq", reference="ok\n"),
-            "bound": dict(artifact="counts.json", text="Seconds", operator="le", reference=10,
+            "literal": dict(text="Print ok followed by a newline."),
+            "bound": dict(text="Seconds", operator="le", reference=10,
                           tolerance=0.25, justification="Clock resolution"),
         }
         self.assertEqual(decode(encode(proposal, schema), schema), proposal)
         self.assertEqual(set(proposal), {"task_instruction"})
-        errors = disputes(task["success_criteria"])
+        requests = repair_requests(task["success_criteria"])
         for role in ("verifier", "refinement"):
-            native = response_schema(role, dict(**proposal, errors=errors))
-            if role == "verifier":
-                spec = examples(native)[0]
-                checks = spec["checks"]
-            else:
-                checks = {k: dict(type="custom", source="return 0") for k in task["success_criteria"]}
-                spec = verifier_repair(checks, errors)
+            inputs = proposal if role == "verifier" else dict(proposal, phase="repair", requests=requests)
+            native = response_schema(role, inputs)
+            spec = examples(native)[0]
+            checks = spec["checks"]
             self.assertEqual(decode(encode(spec, native), native), spec)
             self.assertEqual(checks.keys(), task["success_criteria"].keys())
-            self.assertEqual(checks["bound"]["type"], "custom")
-            checks["bound"] = dict(type="builtin", function="file_exists", args={})
+            self.assertEqual(checks["bound"]["check"]["type"], "custom")
+            checks["bound"]["check"] = dict(type="builtin", function="file_exists", args={"path": "counts.json"})
             with self.assertRaises(ValueError):
                 validate(native, spec)
 
     def test_execution_host_failure_does_not_become_a_measurement(self):
         from terminaltaskgenesis.harness.core import InfrastructureError
 
-        ctx = self.probe_context({"artifact": "answer", "reference": "expected"}, {}, {"answer": "different"})
+        ctx = self.probe_context({"text": "Print the expected answer."}, {}, {"answer": "different"})
         with patch("terminaltaskgenesis.harness.runtime.execute", side_effect=InfrastructureError("Unavailable")):
             with self.assertRaises(InfrastructureError):
-                experiment(ctx, ctx.image, ctx.folder / "artifacts", "probe", 1, "item", {"script": 'cat "$1"'})
+                experiment(ctx, ctx.image, ctx.folder / "artifacts", "probe", 1, "item",
+                           {"script": 'cat "$SUBMISSION/answer"'})
 
     def test_duplicate_key_does_not_fail_a_separate_locale_requirement(self):
         ctx = self.probe_context({}, {"input": "NULL Hello\nfr-FR Bonjour\n"},
@@ -591,101 +700,89 @@ cat in""",
         rules.clear()
         observations = {}
         for i, (key, locale) in enumerate((("R1", "NULL"), ("R2", "fr-FR")), 1):
-            rules[key] = {"artifact": "rows"}
+            rules[key] = {"text": f"Match the input rows for {locale}."}
             select = f"grep '^{locale} '"
-            request = dict(script=select + ' "$1"', reference=select + " input")
+            request = dict(script=select + ' "$SUBMISSION/rows"', reference=select + " input")
             record = experiment(ctx, ctx.image, ctx.folder / "artifacts", "judge", i, key, request)
             observations[record["rule"]] = (record["probe"]["output"], record["reference"]["output"])
         self.assertEqual(observations, {"R1": ("NULL Hello\nNULL Hello\n", "NULL Hello\n"),
                                         "R2": ("fr-FR Bonjour\n", "fr-FR Bonjour\n")})
 
     def test_literal_newlines_and_status_words_are_not_interpreted_as_labels(self):
-        rule = {"artifact": "answer", "reference": "hello\n"}
+        rule = {"text": "Print hello and a newline."}
         ctx = self.probe_context(rule, {}, {"answer": ""})
         artifacts = ctx.folder / "artifacts"
         for value in ("hello\n", "hello\n\n", "PASS", "FALSE", "unknown", "   ", "", "FAIL\n"):
             with self.subTest(value=value):
                 (artifacts / "answer").write_text(value)
-                reading = experiment(ctx, ctx.image, artifacts, "measure", 1, "item", {"script": 'cat "$1"'})
+                reading = experiment(ctx, ctx.image, artifacts, "measure", 1, "item",
+                                     {"script": 'cat "$SUBMISSION/answer"'})
                 self.assertEqual(reading["probe"], {"exit_code": 0, "output": value})
                 self.assertNotIn("status", reading)
 
-    def test_delivery_and_regeneration_bind_distinct_observation_times(self):
-        from terminaltaskgenesis.agents.plan_agent import handoff_path, validate_instruction
-
-        criteria = {
-            k: dict(text="Check this report.", artifact="out", operator="eq", phase=k)
-            for k in ("handoff", "runtime")
-        }
-        task = dict(objective="Reproduce a submitted report.", initial_state={},
+    def test_builtin_paths_are_explicit_in_both_generation_and_authorized_repair(self):
+        task = dict(objective="Submit and regenerate a report.", initial_state={},
                     deliverables={"out": file_spec("Report"), "tool": file_spec("Generator")},
                     runtime_outputs={"out": dict(file_spec("Regenerated report"), producer="tool")},
-                    success_criteria=criteria)
-        validate_instruction(task)
-        self.assertEqual(handoff_path(task, criteria["handoff"]), "out")
-        self.assertEqual(handoff_path(task, criteria["runtime"]), "tool")
-        spec = dict(helpers="", fixtures={}, checks={
-            "handoff": dict(type="builtin", function="file_exists", args={}),
-            "runtime": dict(type="custom", source="return False"),
-        })
-        schema = response_schema("verifier", dict(task_instruction=task))
-        validate(schema, spec)
-        spec["checks"]["runtime"] = spec["checks"]["handoff"]
-        with self.assertRaises(ValueError):
+                    success_criteria={"report": dict(text="Submit the report.")})
+        check = dict(type="builtin", function="file_exists", args={"path": "out"})
+        for role in ("verifier", "refinement"):
+            inputs = dict(task_instruction=task)
+            spec = dict(checks={"report": dict(cases={}, fixtures={}, check=check)})
+            if role == "refinement":
+                inputs.update(phase="repair", requests=repair_requests(["report"]))
+            schema = response_schema(role, inputs)
             validate(schema, spec)
+            spec["checks"]["report"]["check"] = dict(check, args={})
+            with self.assertRaises(ValueError):
+                validate(schema, spec)
 
     def test_generated_docs_and_prompt_share_the_same_checks(self):
-        from terminaltaskgenesis.agents._prompt import VERIFICATION_SCOPE
-
-        for prompt in (PLAN, WRITE, REPAIR):
-            self.assertIn(VERIFICATION_SCOPE, prompt)
-            self.assertNotIn("# Return Format", prompt)
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
-        for prompt in (PLAN, WRITE, REPAIR):
+        for text in (WRITE, REPAIR):
+            self.assertIn("handoff(", text)
+            self.assertIn("results[", text)
+            self.assertIn(".outputs[", text)
+        for prompt in (PLAN, WRITE, RECHECK, REPAIR, REVIEW):
+            self.assertNotIn("# Return Format", prompt)
             self.assertTrue(prompt in readme, f"README prompt out of sync for {prompt.splitlines()[1]}")
 
     def test_check_ids_and_task_cannot_be_redefined_by_grading(self):
         from terminaltaskgenesis.protocols.return_format import examples
 
-        task = examples(response_schema("planning", {}))[0]["task_instruction"]
+        proposal = examples(response_schema("planning", {}))[0]
+        task = proposal["task_instruction"]
+        requests = repair_requests(task["success_criteria"])
         for role in ("verifier", "refinement"):
-            errors = disputes(task["success_criteria"])
-            schema = response_schema(role, dict(task_instruction=task, errors=errors))
+            inputs = proposal if role == "verifier" else dict(proposal, phase="repair", requests=requests)
+            schema = response_schema(role, inputs)
             example = examples(schema)[0]
             with self.assertRaises(ValueError):
                 validate(schema, dict(example, task_instruction=task))
-            unknown = {"unknown": dict(type="custom", source="return True")}
+            unknown = {"unknown": next(iter(example["checks"].values()))}
             with self.assertRaises(ValueError):
-                validate(schema, dict(example, checks=unknown) if role == "verifier" else verifier_repair(unknown, errors))
-            if role == "verifier":
-                self.assertEqual(example["checks"].keys(), task["success_criteria"].keys())
-                for key in task["success_criteria"]:
-                    incomplete = dict(example["checks"])
-                    incomplete.pop(key)
-                    with self.assertRaises(ValueError):
-                        validate(schema, dict(example, checks=incomplete))
+                validate(schema, dict(example, checks=unknown))
+            self.assertEqual(example["checks"].keys(), task["success_criteria"].keys())
+            for key in task["success_criteria"]:
+                incomplete = dict(example["checks"])
+                incomplete.pop(key)
+                with self.assertRaises(ValueError):
+                    validate(schema, dict(example, checks=incomplete))
 
-    def test_checker_failure_on_an_empty_handoff_stops_before_solving(self):
+    def test_numeric_probes_do_not_run_the_business_checker(self):
         self.author.initial = {"delay": "exit 2"}
-        result = self.generate()
-        self.assertEqual(result["history"][0]["target"], "verifier")
-        self.assertTrue(any(e["action"] == "checker_error" for e in self.ctx.history))
+        result = self.generate(until="verifier")
+        self.assertEqual(result["result"], "draft")
+        self.assertTrue(any(e["action"] == "boundary_check" for e in self.ctx.history))
+        self.assertFalse(any(e["action"] in ("grade", "checker_error") for e in self.ctx.history))
         self.assertFalse(any(k in {"solution", "solution_judge", "mutation"} for k, _ in self.author.calls))
 
-    def test_refinement_requires_reason_even_for_script_only_edits(self):
-        from terminaltaskgenesis.agents.evaluation_refinement import merge
-
+    def test_refinement_requires_reason_and_evidence_before_requesting_repairs(self):
         task = self.author("planning", PLAN, {})["task_instruction"]
         errors = disputes(["delay"])
-        schema = response_schema("refinement", dict(task_instruction=task, errors=errors))
-        check = dict(type="custom", source="return Decimal((workspace / 'delay.txt').read_text())\n")
-        spec = verifier_repair({"delay": check}, errors)
+        schema = response_schema("refinement", dict(task_instruction=task, phase="review", errors=errors))
+        spec = review_decisions(errors)
         validate(schema, spec)
-        current = dict(checks={"delay": dict(type="custom", source="return 0")}, helpers="import decimal", fixtures={})
-        updated = merge(current, spec["verifier_patch"], task["success_criteria"])
-        self.assertEqual(updated["checks"], {"delay": check})
-        self.assertEqual(updated["helpers"], current["helpers"])
-        self.assertEqual(current["checks"]["delay"]["source"], "return 0")
         for field in ("reason", "evidence_ids", "criterion_id", "solution_id", "outcome"):
             invalid = dict(spec["decisions"][0])
             invalid.pop(field)
@@ -693,7 +790,7 @@ cat in""",
                 validate(schema, dict(spec, decisions=[invalid]))
 
     def test_judge_can_check_public_baseline_separately_from_submission(self):
-        rule = dict(artifact="file", operator="eq", text="Preserve public input.", baseline="file")
+        rule = dict(text="Preserve public input.")
         ctx = self.probe_context(rule, {"file": "before"}, {"file": "after"})
         record = experiment(ctx, ctx.image, ctx.folder / "artifacts", "probe", 1, "item", dict(
             script='cat "$SUBMISSION/file"; cat file', reference='test -z "$SUBMISSION"; cat file'))
@@ -831,7 +928,7 @@ cat in""",
                     self.assertEqual(records[0]["probe"]["exit_code"], 3)
                     self.assertNotIn("verifier", inputs)
                     self.assertNotIn("submissions", inputs)
-                    return {"run": {"delay": {"script": 'cat "$1"'}}}
+                    return {"run": {"delay": {"script": self.author.probes["delay"]}}}
             return data
 
         result = self.generate(answer)
@@ -883,12 +980,16 @@ cat in""",
         check = ctx.initial.files["checks"]["delay"]
         ctx.initial = Suite(dict(ctx.initial.files, checks={"other": check}), ctx.initial.image, ctx.initial.folder)
         ctx.grader = ctx.initial
-        with self.assertRaises(Problem):
+        with self.assertRaises(Problem) as failed:
             EvaluationRefinement().run(ctx)
+        self.assertEqual(failed.exception.target, "verifier")
         baseline = json.loads((ctx.folder / "before.json").read_text())
-        gaps = {(e["criterion_id"], e["actual"]) for e in baseline["errors"]
+        self.assertFalse(baseline["complete"])
+        gaps = {(e["criterion_id"], e["evidence_ids"][0]) for e in baseline["errors"]
                 if e["error_type"] == "contract_error" and e["solution_id"] is None}
-        self.assertEqual(gaps, {("delay", "missing"), ("other", "present")})
+        self.assertEqual(gaps, {("delay", "v0/checks/delay"), (None, "v0/checks/other")})
+        for row in baseline["cases"]:
+            self.assertEqual(row["actual_label"], FAIL if row.get("precheck") else None)
         self.assertEqual(set(ctx.criteria), {"delay"})
 
     def test_verifier_cannot_leak_private_code_or_mutate_public_terms(self):
@@ -920,7 +1021,7 @@ cat in""",
         self.assertEqual(self.ctx.criteria["delay"]["tolerance"], 0.25)
         review = next(i for k, i in self.author.calls if k == "judge")
         self.assertEqual(review["task_instruction"], self.ctx.plan["task_instruction"])
-        self.assertEqual(review["verifier"]["checks"]["delay"]["source"], self.author.initial["delay"])
+        self.assertEqual(review["verifier"]["checks"]["delay"]["cases"]["sample"]["shell"], self.author.initial["delay"])
         self.assertNotIn("9.75", (self.out / "exported/instruction.md").read_text())
 
     def test_refinement_cannot_change_public_terms(self):
@@ -932,13 +1033,21 @@ cat in""",
             return data
 
         result = self.generate(answer)
-        self.assertEqual(result["history"][0]["target"], "refinement")
         rejected = [e["feedback"] for e in self.ctx.history if e["action"] == "invalid_response"]
-        self.assertEqual(len(rejected), self.ctx.refinement_rounds)
+        self.assertEqual(result["result"], "exported")
+        review, = [data for role, data in self.author.calls if role == "judge"]
+        self.assertEqual(review["evaluation"]["version"], 0)
+        self.assertEqual(review["evaluation"]["label_updates"], [])
+        self.assertEqual(review["task_instruction"], self.ctx.plan["task_instruction"])
+        attempts = [i for role, i in self.author.calls if role == "refinement"]
+        self.assertEqual(len(rejected), len(attempts))
+        self.assertTrue(any("correction" in i for i in attempts))
+        self.assertTrue(all(i["phase"] == "review" for i in attempts))
         self.assertTrue(all("task_instruction" in e["field"] for e in rejected))
+        self.assertEqual(self.ctx.grader.files, self.ctx.initial.files)
         self.assertEqual(self.ctx.criteria["delay"]["tolerance"], 0.25)
         self.assertEqual(self.ctx.plan, json.loads((self.ctx.folder / "plan.json").read_text()))
-        self.assertFalse((self.out / "exported").exists())
+        self.assertEqual((self.out / "exported/instruction.md").read_text(), self.ctx.instruction)
 
     def test_missing_public_bound_is_not_inferred_from_prose(self):
         def answer(role, prompt, inputs):
@@ -1003,15 +1112,24 @@ cat in""",
             criterion="delay", issue="Which queue sizes count?", impact="Private verifier observation.",
         )]}
 
+        feedback = dict(issue="The delay criterion omits the workload.",
+                        correction="Measure only the supplied queue.")
+
         def answer(role, prompt, inputs):
             if role == "verifier" and self.ctx.attempt == 0:
                 return request
-            result = self.author(role, prompt, inputs)
             if role == "planning" and self.ctx.attempt:
-                self.assertEqual(set(inputs["feedback"]), {"issue", "correction"})
+                self.assertEqual(inputs["feedback"], feedback)
+                self.assertEqual(inputs["clarification_ids"], ["delay"])
                 self.assertNotIn("Private verifier observation", json.dumps(inputs))
+                self.assertNotIn("Which queue sizes count?", json.dumps(inputs))
                 self.assertEqual(inputs["previous"], json.loads((self.out / "attempt-00/plan.json").read_text()))
-                result["task_instruction"]["constraints"] = "Measure only the supplied queue."
+                delay = inputs["previous"]["task_instruction"]["success_criteria"]["delay"]
+                return dict(task_instruction=dict(constraints=inputs["feedback"]["correction"],
+                                                  success_criteria={"delay": delay}), rebuild_environment=False)
+            result = self.author(role, prompt, inputs)
+            if role == "judge" and self.ctx.attempt == 0:
+                result["finding"]["feedback"] = feedback
             return result
 
         result = self.generate(answer, retries=1)
@@ -1021,7 +1139,8 @@ cat in""",
         self.assertTrue(last["acceptance"]["passed"])
         self.assertEqual(result["history"][0]["target"], "planning")
         self.assertIn("Private verifier observation", result["history"][0]["reason"])
-        self.assertEqual(last["task_instruction"]["constraints"], "Measure only the supplied queue.")
+        self.assertEqual(last["task_instruction"]["constraints"], feedback["correction"])
+        self.assertEqual(sum(role == "environment" for role, _ in self.author.calls), 1)
         self.assertEqual(self.ctx.criteria["delay"]["tolerance"], 0.25)
         self.assertFalse(any(e.get("role") == "solution" and e["attempt"] == 0 for e in self.ctx.history))
 

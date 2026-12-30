@@ -1,0 +1,3 @@
+[
+  {"run_id":"exception-run","status":"infeasible","diagnosis":{"code":"exception","required_row_ids":["z1","z2"]}}
+]

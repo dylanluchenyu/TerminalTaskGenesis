@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 
 from .agents.res_agent import web
-from .harness.core import ResearchConfig, save
+from .harness.core import ResearchConfig, Run, save
 from .llm.model import Model
 from .pipeline import AGENTS, Pipeline
 
@@ -35,7 +35,7 @@ def main():
     parser.add_argument("--base-url", help="Chat Completions endpoint base, including /v1")
     parser.add_argument("--solutions", type=int, default=4, help="Blind attempts per round")
     parser.add_argument("--mutations-per-criterion", type=int, default=3, help="Edits per public success criterion")
-    parser.add_argument("--steps", type=int, default=3, help="Terminal turns per attempt")
+    parser.add_argument("--steps", type=int, default=Run.steps, help="Shell operations per solver (default: %(default)s)")
     parser.add_argument("--verifier-syntax-retries", type=int, default=2,
                         help="Extra attempts to repair invalid Python fragments before building the verifier")
     parser.add_argument("--refinement-rounds", type=int, default=5,
@@ -60,7 +60,7 @@ def main():
                 parser.error("--research-only cannot reuse a proposal")
             if args.source:
                 parser.error("--research-only searches online. For local sources use --until research")
-            report = web.search(args.topic)
+            report = web.search([dict(channel=c, query=args.topic) for c in ("github", "crossref")], {})
             args.out.mkdir(parents=True)
             save(args.out / "research.json", report)
             print(len(report["sources"]), "sources in", args.out.resolve() / "research.json")

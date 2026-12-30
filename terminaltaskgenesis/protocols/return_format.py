@@ -67,6 +67,10 @@ def examples(schema):
     return [sample(branch) for branch in schema.get("anyOf", [schema])]
 
 
+def prompt_examples(schema):
+    return schema["examples"] if "examples" in schema else examples(schema)
+
+
 def return_format(schema, samples=None):
     """Render the exact response shape, optionally with transport-encoded examples."""
     refs = []
@@ -84,6 +88,8 @@ def return_format(schema, samples=None):
             text = separator.join(options)
         elif node.get("type") == "array":
             text = "[" + shape(node["items"]) + "]"
+            if "description" in node:
+                text += " (" + node["description"] + ")"
         elif node.get("type") == "object":
             groups = {}
             for key, field in node.get("properties", {}).items():
@@ -100,7 +106,8 @@ def return_format(schema, samples=None):
         else:
             text = node.get("type", "string")
         limits = ("minItems", "maxItems", "minProperties", "maxProperties", "minLength", "maxLength",
-                  "minimum", "maximum", "uniqueItems", "pattern", "not", "if", "then", "dependentRequired")
+                  "minimum", "maximum", "uniqueItems", "contains", "maxContains", "pattern", "not",
+                  "if", "then", "dependentRequired")
         rules = [key + "=" + _json(node[key]) for key in limits if key in node]
         return text + (" (" + ", ".join(rules) + ")" if rules else "")
 
@@ -112,6 +119,9 @@ def return_format(schema, samples=None):
     ]
     for name in refs:  # Nested definitions may add more references.
         lines.append(name + " = " + shape(schema["$defs"][name]))
-    lines.append("Example replies (choose one shape and supply your own values)")
-    lines.extend(map(_json, examples(schema) if samples is None else samples))
+    if samples is None:
+        samples = prompt_examples(schema)
+    if samples:
+        lines.append("Example replies (choose one shape and supply your own values)")
+        lines.extend(map(_json, samples))
     return "\n".join(lines)

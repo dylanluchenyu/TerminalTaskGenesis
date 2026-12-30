@@ -1,0 +1,5 @@
+row_id,imsi,pseudonym,line_number,plan
+n1," 001-01 234 "," Straẞe "," +86- 12-3 ",A
+n2," １２３ ",,,B
+n3,,p,++12,C
+n4,,ß,,D

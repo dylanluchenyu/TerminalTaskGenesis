@@ -1,0 +1,7 @@
+[
+  {"run_id":"alt-run","row_id":"alt-a","payload":{"keep":false},"value":10},
+  {"run_id":"alt-run","row_id":"alt-b","payload":{"keep":true},"value":20},
+  {"run_id":"alt-run","row_id":"alt-c","value":30},
+  {"run_id":"alt-run","row_id":"alt-d","payload":["opaque",1],"value":40},
+  {"run_id":"alt-feasible","row_id":"alt-f","value":1}
+]

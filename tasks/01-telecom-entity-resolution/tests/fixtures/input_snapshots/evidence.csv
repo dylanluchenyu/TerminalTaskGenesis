@@ -1,0 +1,6 @@
+row_id,imsi,pseudonym,line_number,plan
+e1,111,,222,A
+e2,111,,333,A
+e3,,p,,A
+e4,ABC,,,A
+e5,,q,,A

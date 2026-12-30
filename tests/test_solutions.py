@@ -11,6 +11,7 @@ from unittest.mock import patch
 from test_pipeline import Author, FixtureRuntime, offline_requests
 
 from terminaltaskgenesis.agents.sol_agent import SolutionAgents
+from terminaltaskgenesis.agents.sol_agent.generation import attempt, originals
 from terminaltaskgenesis.agents.sol_agent.judge import aggregate
 from terminaltaskgenesis.harness.core import FAIL, PASS, UNKNOWN, InfrastructureError, Problem
 from terminaltaskgenesis.llm.model import Model
@@ -40,12 +41,10 @@ class SolutionTests(unittest.TestCase):
 
     def answer(self, role, prompt, inputs):
         if role == "solution":
-            return {"script": self.author.solve, "done": True}
+            return {"shell_command": self.author.solve, "done": True}
         if role == "solution_judge":
             self.panels.append((prompt, inputs))
             status = self.judgments[inputs["judge_id"] - 1]
-            if self.empty and not inputs["artifacts"]:
-                status = FAIL
             return {"results": [dict(criterion_id=key, reason="Observation", status=status,
                                      evidence_ids=[] if status == UNKNOWN else ["replay"])
                                 for key in self.ctx.rules]}
@@ -53,6 +52,121 @@ class SolutionTests(unittest.TestCase):
             return dict(target_criterion_id=inputs["target_criterion_id"],
                         mutations=[dict(edit="rm -rf out", description="Delete all")])
         return self.author(role, prompt, inputs)
+
+    def test_fifth_command_can_fix_a_failed_submission_and_replay_without_prior_state(self):
+        from terminaltaskgenesis.agents.sol_agent.evidence import replay
+
+        self.assertEqual(self.ctx.steps, 5)
+        actions = [
+            ("touch transient", False),
+            ("test ! -f transient", False),
+            ("echo exploration >&2; exit 8", False),
+            ("mkdir out; echo partial >out/count; echo broken >&2; exit 7", True),
+            ("test ! -e transient && test ! -e out\n" + self.author.solve, True),
+        ]
+        seen = []
+
+        def solve(role, prompt, inputs):
+            seen.append(inputs)
+            command, done = actions[len(seen) - 1]
+            return dict(shell_command=command, done=done)
+
+        self.ctx.model = solve
+        case, = originals(self.ctx, 1)
+        self.assertEqual([i["remaining"] for i in seen], [5, 4, 3, 2, 1])
+        self.assertEqual([o["exit_code"] for o in seen[-1]["observations"]], [0, 0, 8, 7])
+        self.assertEqual(seen[-1]["observations"][-1], dict(
+            shell_command=actions[-2][0], exit_code=7, output="broken\n"))
+        self.assertEqual(case.script, actions[-1][0])
+        self.assertEqual((case.artifacts / "out/count").read_text().strip(), "3")
+        self.assertFalse((self.ctx.folder / case.name / "step-4").exists())
+        rerun, _ = replay(self.ctx, case, self.ctx.image, "clean")
+        self.assertEqual(rerun["exit_code"], 0)
+        self.assertEqual(rerun["outputs"], case.outputs)
+
+    def test_multiline_shell_handoff_preserves_languages_and_collects_only_declared_paths(self):
+        paths = {"client": "print(42)", "server": "console.log(42);"}
+        self.ctx.plan["task_instruction"]["deliverables"] = {
+            name: dict(type="file", description="Source") for name in paths
+        }
+        command = "touch scratch\n" + "".join(
+            f"cat >{name} <<'SOURCE'\n{source}\nSOURCE\n" for name, source in paths.items()
+        )
+        self.ctx.model = lambda *_: dict(shell_command=command, done=True)
+        case, = originals(self.ctx, 1)
+        self.assertEqual(len(case.steps), 1)
+        self.assertEqual(case.script, command)
+        self.assertEqual(set(case.outputs), set(paths))
+        for path, source in paths.items():
+            self.assertEqual((case.artifacts / path).read_text(), source + "\n")
+
+    def test_exhausted_workers_leave_no_detail_or_labels_and_use_only_existing_rounds(self):
+        remaining = []
+
+        def unfinished(role, prompt, inputs):
+            self.assertEqual(role, "solution")
+            remaining.append(inputs["remaining"])
+            # First round never submits. Second round attempts submission but exits nonzero.
+            submit = len(remaining) > 5
+            command = "mkdir out; echo unsubmitted-token > out/count; cat out/count"
+            return dict(shell_command=command + ("; exit 7" if submit else ""), done=submit)
+
+        self.ctx.model = unfinished
+        with self.assertRaisesRegex(Problem, "no_replayable_original"):
+            SolutionAgents().run(self.ctx)
+        self.assertEqual(remaining, [5, 4, 3, 2, 1] * 2)
+        self.assertFalse(self.ctx.candidates or self.ctx.collection)
+        self.assertFalse(list(self.ctx.folder.glob("original-*")))
+        self.assertFalse(any(e["action"] in ("step", "submission", "judge_result", "mutation")
+                             for e in self.ctx.history))
+        self.assertEqual([e["turns"] for e in self.ctx.history if e["action"] == "generation_discarded"], [5, 5])
+        for path in self.ctx.root.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"unsubmitted-token", path.read_bytes(), path)
+
+    def test_discard_removes_cli_details_but_preserves_call_accounting(self):
+        from terminaltaskgenesis.llm.codex_cli import CodexCLI
+
+        run = subprocess.run
+
+        def command(args, **kwargs):
+            if args[0] != "codex":
+                return run(args, **kwargs)
+            reply = dict(answer=dict(shell_command="echo private-trial; exit 2", done=True))
+            (kwargs["cwd"] / "response.txt").write_text(json.dumps(reply))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        self.ctx.model = CodexCLI(self.ctx.root, "fixture")
+        self.ctx.steps = 2
+        with patch("subprocess.run", side_effect=command):
+            self.assertEqual(originals(self.ctx, 1), [])
+        self.assertEqual(len(list((self.ctx.root / "calls").glob("*/meta.json"))), 2)
+        for path in self.ctx.root.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"private-trial", path.read_bytes(), path)
+
+    def test_protocol_correction_does_not_spend_a_terminal_turn(self):
+        turns = []
+
+        def solve(role, prompt, inputs):
+            turns.append(inputs["remaining"])
+            if "correction" not in inputs:
+                return dict(script="exit 1", done=True)
+            return dict(shell_command=self.author.solve, done=True)
+
+        self.ctx.model = solve
+        self.ctx.steps = 1
+        case, = originals(self.ctx, 1)
+        self.assertEqual(turns, [1, 1])
+        self.assertEqual(len(case.steps), 1)
+        self.assertEqual(case.script, self.author.solve)
+
+    def test_solver_transport_error_is_not_exhaustion(self):
+        self.ctx.model = lambda *_: dict(shell_command=":", done=True)
+        with patch.object(self.ctx.runtime, "execute", side_effect=InfrastructureError("daemon offline")):
+            with self.assertRaisesRegex(InfrastructureError, "daemon offline"):
+                SolutionAgents().run(self.ctx)
+        self.assertFalse(any(e["action"] in ("submission", "generation_discarded") for e in self.ctx.history))
 
     def test_all_unknown_has_no_parent_and_records_discarded_attempts(self):
         self.judgments = [UNKNOWN] * 3
@@ -102,11 +216,20 @@ class SolutionTests(unittest.TestCase):
                 SolutionAgents().run(self.ctx)
         self.assertFalse(any(role == "mutation" for role, _ in self.author.calls))
 
-    def test_empty_failing_handoff_is_kept_and_every_panel_is_blind(self):
+    def test_empty_mutations_are_kept_without_judges_or_criterion_labels(self):
         self.empty = True
         SolutionAgents().run(self.ctx)
         self.assertEqual([c.status for c in self.ctx.collection], [PASS, FAIL, FAIL])
-        self.assertEqual(len(self.panels), 9)
+        saved = json.loads(self.ctx.collection_path.read_text())
+        self.assertNotIn("precheck", saved[0])
+        for case, row in zip(self.ctx.collection[1:], saved[1:]):
+            self.assertEqual(row, json.loads((case.artifacts.parent / "submission.json").read_text()))
+            self.assertEqual(row["precheck"]["kind"], "missing")
+            self.assertIn(row["precheck"]["path"], self.ctx.deliverables)
+            self.assertEqual(row["judge_results"], [])
+            self.assertEqual(row["criterion_labels"], {})
+            self.assertEqual(row["label"], FAIL)
+        self.assertEqual(len(self.panels), 3)
         self.assertEqual(len({prompt for prompt, _ in self.panels}), 1)
         for _, inputs in self.panels:
             self.assertEqual(set(inputs), {
@@ -117,6 +240,20 @@ class SolutionTests(unittest.TestCase):
         self.assertEqual({e["role"] for e in self.ctx.history
                           if e["action"] == "request" and e["stage"] == "solutions"},
                          {"solution", "solution_judge", "mutation"})
+
+    def test_wrong_type_skips_all_panels_and_preserves_the_existing_retry_budget(self):
+        self.author.solve = "mkdir -p out/count; touch out/colors"
+        with self.assertRaisesRegex(Problem, "no_replayable_original"):
+            SolutionAgents().run(self.ctx)
+        self.assertEqual(self.panels, [])
+        self.assertEqual(self.ctx.valid_solutions, [])
+        failures = [e for e in self.ctx.history if e["action"] == "submission"]
+        self.assertEqual(len(failures), 2)
+        for event in failures:
+            self.assertEqual(event["label"], FAIL)
+            self.assertEqual(event["precheck"], dict(kind="type", path="out/count",
+                                                      expected="file", actual="directory"))
+            self.assertFalse(event["discarded"])
 
     def test_partial_unknown_discards_only_the_inconclusive_mutation(self):
         def mixed(role, prompt, inputs):
@@ -138,6 +275,38 @@ class SolutionTests(unittest.TestCase):
         self.assertEqual(discarded["criterion_labels"], {"colors": PASS, "count": UNKNOWN})
         self.assertTrue((self.ctx.root / discarded["evidence_path"]).is_file())
         self.assertNotIn(discarded["solution_id"], {c.name for c in self.ctx.collection})
+
+    def test_judges_can_probe_multiple_files_and_program_status_independently(self):
+        from terminaltaskgenesis.agents.sol_agent.judge import evaluate
+
+        task = self.ctx.plan["task_instruction"]
+        task["deliverables"]["tool"] = dict(type="file", description="A shell program.")
+        task["success_criteria"] = {
+            "relation": dict(text="The total must be at least the number of distinct colors."),
+            "behavior": dict(text="sh tool must print ready and exit 7."),
+        }
+        self.author.solve += "\necho 'printf ready; exit 7' > tool"
+        case, = originals(self.ctx, 1)
+
+        def judge(role, prompt, inputs):
+            self.assertEqual(role, "solution_judge")
+            if not inputs["experiments"]:
+                return {"run": {
+                    "relation": {"script": 'test "$(cat "$SUBMISSION/out/count")" -ge "$(wc -l < out/colors)"'},
+                    "behavior": {"script": 'test "$#" -eq 0; sh tool'},
+                }}
+            relation, behavior = inputs["experiments"]
+            self.assertEqual(relation["probe"], dict(exit_code=0, output=""))
+            self.assertEqual(behavior["probe"], dict(exit_code=7, output="ready"))
+            return {"results": [
+                dict(criterion_id=r["rule"], status=PASS, reason="Observed the required behavior.",
+                     evidence_ids=[r["id"]]) for r in (relation, behavior)
+            ]}
+
+        self.ctx.model = judge
+        evaluate(self.ctx, [case])
+        self.assertEqual(case.expected, {"relation": PASS, "behavior": PASS})
+        self.assertEqual(len(case.judge_results), 3)
 
     def test_archived_panel_rejects_incomplete_seats_and_unissued_evidence(self):
         self.empty = True
@@ -183,11 +352,9 @@ class SolutionTests(unittest.TestCase):
         self.assertEqual(len(list(self.ctx.folder.glob("rejected-*.json"))), 6)
 
     def test_invalid_scripts_and_non_boolean_done_cannot_execute(self):
-        from terminaltaskgenesis.agents.sol_agent.generation import attempt
-
         for script, done in [(" \n", True), (None, True), ("echo x\0", True), (":", 1), (":", "true")]:
             with self.subTest(script=script, done=done), patch.object(self.ctx.runtime, "execute") as execute:
-                self.ctx.model = lambda *_: {"script": script, "done": done}
+                self.ctx.model = lambda *_: {"shell_command": script, "done": done}
                 with self.assertRaises(InvalidResponse):
                     attempt(self.ctx, "invalid")
                 execute.assert_not_called()

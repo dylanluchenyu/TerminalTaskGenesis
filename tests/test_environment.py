@@ -1,5 +1,6 @@
 """Env Agent isolation, path roles and local retries without Docker or model calls."""
 
+import json
 from pathlib import Path
 from subprocess import TimeoutExpired, run
 from tempfile import TemporaryDirectory
@@ -23,7 +24,7 @@ def instruction():
         initial_state={"tool": entry()},
         deliverables={"tool": entry()},
         runtime_outputs={},
-        success_criteria={"works": {"artifact": "tool", "text": "Works on the supplied input.", "operator": "eq"}},
+        success_criteria={"works": {"text": "Works on the supplied input."}},
     )
 
 
@@ -89,6 +90,54 @@ class EnvironmentTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate(schema, dict(reply, files={**needed, unexpected: "early"}))
 
+    def test_open_directory_members_cannot_replace_required_paths_on_the_wire(self):
+        from terminaltaskgenesis.protocols.schemas import InvalidResponse, response_schema, validate
+        from terminaltaskgenesis.protocols.wire import decode, encode, prepare
+
+        task = instruction()
+        task["initial_state"].update({"data": entry("directory"), "data/a": entry(), "data/b": entry()})
+        scope = generation_scope(task)
+        schema = response_schema("environment", dict(instruction=task, scope=scope))
+        wire, prompt = prepare(schema, "Create the starting workspace")
+        for path in scope["files"]:
+            self.assertIn(path, prompt)
+        reply = workspace(files={"tool": "", "data/a": "a", "data/b": "b", "data/extra": "more"})
+        raw = encode(reply, schema)
+        self.assertEqual(decode(raw, schema), reply)
+        raw["answer"]["files"] = [row for row in raw["answer"]["files"] if row["key"] != "data/a"]
+        validate(wire, raw)
+        with self.assertRaises(InvalidResponse) as error:
+            decode(raw, schema)
+        self.assertEqual(error.exception.feedback["field"], ["files", "data/a"])
+
+    def test_missing_starters_get_one_response_repair_before_build(self):
+        temp = self.context()
+        task = temp.plan["task_instruction"]
+        task["initial_state"].update({"seed": entry("directory"), "seed/a": entry(), "seed/b": entry()})
+        bad = workspace(files={}, directories=["seed"])
+        good = workspace(files={"tool": "starter", "seed/a": "a", "seed/b": "b"})
+        model = Mock(request_gate=MODEL_REQUESTS, side_effect=[bad, good])
+        ctx = Run(temp.root, "test", model, temp.runtime, stage="environment", plan=temp.plan)
+        EnvAgent().run(ctx)
+        retry = model.call_args.args[2]
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(retry["previous"], bad)
+        self.assertEqual(retry["feedback"]["expected"], {"missing": ["tool", "seed/a", "seed/b"]})
+        self.assertEqual([e["phase"] for e in ctx.history if e["action"] == "environment_failure"], ["response"])
+        self.assertFalse((ctx.folder / "environment-failed").exists())
+        ctx.runtime.build.assert_called_once()
+
+    def test_empty_initial_state_needs_no_files_or_directories(self):
+        from terminaltaskgenesis.protocols.schemas import response_schema
+        from terminaltaskgenesis.protocols.wire import decode, encode
+
+        task = instruction()
+        task["initial_state"] = {}
+        schema = response_schema("environment", dict(instruction=task, scope=generation_scope(task)))
+        reply = workspace(files={}, smoke=":")
+        work = validate_workspace(decode(encode(reply, schema), schema), task)
+        self.assertEqual((work["files"], work["directories"]), ({}, []))
+
     def test_scope_includes_overlapping_starters_but_no_implicit_parents_or_future_paths(self):
         task = instruction()
         task["initial_state"].update({"a/fixed": entry(content=""), "a/empty": entry("directory"),
@@ -98,8 +147,8 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(generation_scope(task), {"files": ["tool", "b/source"], "directories": ["a/empty"]})
 
     def test_fixed_content_including_empty_input_survives_all_path_roles(self):
-        generated = {"data/example": "generated"}
-        reply = workspace(files=generated.copy(), directories=["data/empty"],
+        generated = {"data/sub/example": "generated"}
+        reply = workspace(files=generated.copy(), directories=["data/sub/extra"],
                           smoke="printf 'α\\r\\nβ' | cmp - tool && test ! -s data/blank")
         ctx = self.context(reply)
 
@@ -118,7 +167,11 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(ctx.workspace["files"], {**fixed, **generated})
         for path, value in ctx.workspace["files"].items():
             self.assertEqual((ctx.environment / "workspace" / path).read_bytes(), value.encode("utf-8"))
-        self.assertTrue((ctx.environment / "workspace/data/empty").is_dir())
+        directories = ["data", "data/empty", "data/sub", "data/sub/extra"]
+        self.assertEqual(ctx.workspace["directories"], directories)
+        self.assertEqual(json.loads((ctx.folder / "manifest.json").read_text())["directories"], directories)
+        for path in directories:
+            self.assertTrue((ctx.environment / "workspace" / path).is_dir())
         ctx.runtime.execute.assert_called_once()
 
     def test_only_fixed_files_require_no_generated_files(self):
@@ -205,7 +258,7 @@ class EnvironmentTests(unittest.TestCase):
                 self.assertEqual(feedback["field"], ["files", next(iter(first["files"]))])
                 self.assertEqual(
                     ctx.workspace,
-                    {**correct, "directories": [], "runtime_outputs": task["runtime_outputs"]},
+                    {**correct, "directories": ["seed"], "runtime_outputs": task["runtime_outputs"]},
                 )
                 self.assertNotIn("runtime_outputs", correct)
                 self.assertNotIn("directories", correct)
@@ -265,12 +318,13 @@ class EnvironmentTests(unittest.TestCase):
         ctx.runtime.build.assert_not_called()
 
     def test_directories_survive_export_and_generated_files_stay_absent(self):
-        ctx = self.context(workspace(files={}, directories=["data/empty"], smoke=":"))
+        ctx = self.context(workspace(files={}, smoke=":"))
         task = ctx.plan["task_instruction"]
         task["initial_state"] = {"data/empty": entry("directory")}
         task["runtime_outputs"] = {"out/report v2.csv": entry(producer="tool")}
         EnvAgent().run(ctx)
         root = ctx.environment / "workspace"
+        self.assertEqual(ctx.workspace["directories"], ["data", "data/empty"])
         self.assertTrue((root / "data/empty").is_dir())
         self.assertFalse((root / "out").exists())
         self.assertFalse((root / "tool").exists())

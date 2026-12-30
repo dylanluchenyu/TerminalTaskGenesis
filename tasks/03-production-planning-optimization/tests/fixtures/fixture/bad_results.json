@@ -1,0 +1,4 @@
+[
+  {"run_id":"alt-run","status":"infeasible","diagnosis":{"code":"x","required_row_ids":["alt-b"]}},
+  {"run_id":"alt-run","status":"feasible","diagnosis":{"code":"y","required_row_ids":[]}}
+]

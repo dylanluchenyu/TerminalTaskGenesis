@@ -1,0 +1,1 @@
+{"allowed_inheritance":[],"required_present":[],"forbidden_spread":[{"source":"C","target":"D","innovation":"x"}],"required_absent":[{"language":"D","innovation":"x"}]}

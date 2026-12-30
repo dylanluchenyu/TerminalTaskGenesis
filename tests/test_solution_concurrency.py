@@ -40,8 +40,8 @@ class SolutionConcurrencyTests(unittest.TestCase):
                 turns.setdefault(actor, []).append(inputs)
                 rounds[inputs["remaining"]].wait()
                 if not inputs["observations"]:
-                    return {"script": f"echo trial-{actor}", "done": False}
-                return {"script": self.author.solve, "done": True}
+                    return {"shell_command": f"echo trial-{actor}", "done": False}
+                return {"shell_command": self.author.solve, "done": True}
             return self.author(role, prompt, inputs)
 
         self.ctx.model = generate
@@ -53,8 +53,56 @@ class SolutionConcurrencyTests(unittest.TestCase):
             self.assertEqual([x["remaining"] for x in pair], [2, 1])
             self.assertEqual(pair[0]["observations"], [])
             self.assertEqual(pair[1]["observations"], [
-                {"script": f"echo trial-{actor}", "exit_code": 0, "output": f"trial-{actor}\n"}
+                {"shell_command": f"echo trial-{actor}", "exit_code": 0, "output": f"trial-{actor}\n"}
             ])
+
+    def test_exhausted_generation_does_not_discard_a_parallel_submission(self):
+        from terminaltaskgenesis.harness.core import EVENT_CONTEXT
+
+        def generate(role, prompt, inputs):
+            if role == "solution":
+                if EVENT_CONTEXT.get()["solution_id"] == "original-1-1":
+                    return dict(shell_command="echo abandoned-output; exit 4", done=True)
+                return dict(shell_command=self.author.solve, done=True)
+            return self.author(role, prompt, inputs)
+
+        self.ctx.model = generate
+        result = self.pipeline.run(0, "solutions")
+        self.assertEqual(result["result"], "draft", result)
+        case, = [c for c in self.ctx.collection if c.role == "original"]
+        self.assertEqual(case.name, "original-1-2")
+        self.assertEqual(len(case.judge_results), 3)
+        self.assertTrue(all(c.parent == case.name for c in self.ctx.collection if c.role == "mutation"))
+        self.assertEqual(sum(e["action"] == "solution_round" for e in self.ctx.history), 1)
+        self.assertEqual((case.artifacts.parent / "solve.sh").read_text(), self.author.solve)
+        for path in self.ctx.root.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"abandoned-output", path.read_bytes(), path)
+
+    def test_schema_failure_skips_only_its_panel_and_preserves_submission_order(self):
+        from terminaltaskgenesis.harness.core import EVENT_CONTEXT, FAIL, PASS
+
+        self.author.artifacts["out/count"]["output_schema"] = dict(type="integer", description="Count.")
+        invalid = self.author.solve + "\necho false >out/count"
+
+        def generate(role, prompt, inputs):
+            if role == "solution":
+                script = invalid if EVENT_CONTEXT.get()["solution_id"] == "original-1-1" else self.author.solve
+                return dict(shell_command=script, done=True)
+            return self.author(role, prompt, inputs)
+
+        self.ctx.model = generate
+        result = self.pipeline.run(0, "solutions")
+        self.assertEqual(result["result"], "draft", result)
+        bad, good, *edits = self.ctx.collection
+        self.assertEqual((bad.name, bad.status, bad.expected), ("original-1-1", FAIL, {}))
+        self.assertEqual(bad.precheck["kind"], "output_schema")
+        self.assertEqual(bad.precheck["path"], "out/count")
+        self.assertEqual(bad.judge_results, [])
+        self.assertEqual((good.name, good.status, len(good.judge_results)), ("original-1-2", PASS, 3))
+        self.assertTrue(edits and all(c.parent == good.name for c in edits))
+        self.assertFalse(any(inputs["script"] == invalid for role, inputs in self.author.calls
+                             if role == "solution_judge"))
 
     def test_panels_overlap_and_merge_in_submission_order(self):
         # Three seats of the first panel plus two seats of another can be live at once.
@@ -118,7 +166,7 @@ class SolutionConcurrencyTests(unittest.TestCase):
             if role == "solution_judge":
                 return {"results": [dict(criterion_id=k, status="UNKNOWN", reason="unsure", evidence_ids=[])
                                     for k in inputs["task_instruction"]["success_criteria"]]}
-            return {"script": ":", "done": True}
+            return {"shell_command": ":", "done": True}
 
         first = self.ctx
         first.model = transport

@@ -1,0 +1,4 @@
+source	target	cost
+A	B	1.0
+A	C	2.0
+B	C	1.0

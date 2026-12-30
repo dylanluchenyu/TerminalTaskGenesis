@@ -1,0 +1,28 @@
+{
+  "losers": [
+    {"tx": "T1", "last_lsn": 120},
+    {"tx": "T2", "last_lsn": 210},
+    {"tx": "T3", "last_lsn": 300}
+  ],
+  "records": [
+    {"lsn": 100, "tx": "T1", "kind": "update", "page_id": "P1", "prev_lsn": null},
+    {"lsn": 110, "tx": "T1", "kind": "update", "page_id": "P2", "prev_lsn": 100},
+    {"lsn": 120, "tx": "T1", "kind": "clr", "page_id": "P2", "prev_lsn": 110, "undo_next": 100},
+    {"lsn": 200, "tx": "T2", "kind": "update", "page_id": "P3", "prev_lsn": null},
+    {"lsn": 210, "tx": "T2", "kind": "update", "page_id": "P4", "prev_lsn": 200},
+    {"lsn": 300, "tx": "T3", "kind": "update", "page_id": "P5", "prev_lsn": null}
+  ],
+  "replay_lsn_trace": [90, 150, 205, 320],
+  "candidate_schedule": [
+    {"type": "observe", "replay_lsn": 90},
+    {"type": "undo", "lsn": 100},
+    {"type": "observe", "replay_lsn": 150},
+    {"type": "undo", "lsn": 120},
+    {"type": "undo", "lsn": 110},
+    {"type": "undo", "lsn": 200},
+    {"type": "observe", "replay_lsn": 205},
+    {"type": "undo", "lsn": 210},
+    {"type": "undo", "lsn": 300},
+    {"type": "observe", "replay_lsn": 320}
+  ]
+}

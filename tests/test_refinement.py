@@ -6,8 +6,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from test_pipeline import Author, FixtureRuntime, fixture_suite, offline_requests, verifier_repair
-from terminaltaskgenesis.agents.evaluation_refinement import EvaluationRefinement
+from test_pipeline import Author, FixtureRuntime, fixture_suite, offline_requests, review_decisions
+from terminaltaskgenesis.agents.evaluation_refinement import EvaluationRefinement, evaluation
 from terminaltaskgenesis.agents.initial_verifier import compile_suite
 from terminaltaskgenesis.agents.sol_agent.generation import submission
 from terminaltaskgenesis.harness.core import FAIL, PASS, STAGES, UNKNOWN, InfrastructureError, Problem, Run, save, write_files
@@ -22,6 +22,7 @@ class RefinementTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.calls = []
         self.edits = []
+        self.reviews = []
         self.author = Author()
         ctx = self.ctx = Run(Path(tmp.name), "Queue", self.respond, FixtureRuntime(), stage="refinement")
         ctx.folder.mkdir()
@@ -58,33 +59,36 @@ class RefinementTests(unittest.TestCase):
 
     def run_stage(self, **initial):
         ctx = self.ctx
-        spec = fixture_suite({**self.author.checks, **initial}, self.author.fixture, self.author.artifacts)
+        spec = fixture_suite({**self.author.checks, **initial}, self.author.fixture)
         ctx.initial = ctx.grader = compile_suite(ctx, spec, "initial")
         return EvaluationRefinement().run(ctx)
 
     def respond(self, role, prompt, data):
         self.assertEqual(role, "refinement")
         self.calls.append(data)
-        if not self.edits:
+        queue = self.reviews if data["phase"] == "review" else self.edits
+        if not queue:
             return self.author(role, prompt, data)
-        edit = self.edits.pop(0)
+        edit = queue.pop(0)
         if isinstance(edit, Exception):
             raise edit
         if callable(edit):
             return edit(data)
-        checks = {k: dict(type="custom", source=v) for k, v in edit.items()}
-        return verifier_repair(checks, data["errors"])
+        return fixture_suite(edit, self.author.fixture)
 
     def change(self, data):
-        decisions, changes = [], []
-        for e in data["errors"]:
-            ids = dict(solution_id=e["solution_id"], criterion_id=e["criterion_id"])
-            changes.append(dict(**ids, new_label=e["actual"]))
-            decisions.append(dict(**ids, outcome="reproduced" if e["expected"] == PASS else "not_reproduced",
-                                  evidence_ids=e["evidence_ids"][1:], reason="Checked the actual handoff"))
-        return dict(label_updates=changes, decisions=decisions)
+        return dict(decisions=[
+            dict(solution_id=e["solution_id"], criterion_id=e["criterion_id"],
+                 outcome="reproduced" if e["expected"] == PASS else "not_reproduced",
+                 evidence_ids=e["evidence_ids"][:1], reason="Checked the actual handoff")
+            for e in data["errors"]
+        ])
 
     def publish(self):
+        for case in self.ctx.collection:
+            for judge in case.judge_results:
+                for item in judge["results"]:
+                    item["status"] = case.expected[item["criterion_id"]]
         save(self.ctx.collection_path, [c.evidence() for c in self.ctx.collection])
         self.labels = self.ctx.collection_path.read_bytes()
 
@@ -95,16 +99,43 @@ class RefinementTests(unittest.TestCase):
         report = self.run_stage()
         self.assertFalse(self.calls)
         self.assertEqual(self.history()["history"], [])
-        self.assertEqual((report["rounds"], report["status"]), (0, "matched"))
+        self.assertEqual((report["rounds"], report["status"]), (0, "complete"))
         self.assertEqual([c["label"] for c in report["cases"]], [PASS, PASS, FAIL, FAIL])
         self.assertEqual(self.ctx.collection_path.read_bytes(), self.labels)
         self.assertTrue((self.ctx.folder / "final/criteria/checks.py").is_file())
         self.assertEqual(json.loads((self.ctx.folder / "final-verifier.json").read_text()), self.ctx.initial.files)
 
+    def test_precheck_failures_stay_out_of_business_grading_and_repair(self):
+        from terminaltaskgenesis.agents.initial_verifier.runner import precheck
+
+        ctx = self.ctx
+        path = ctx.folder / "incomplete/artifacts"
+        write_files(path, {"out/count": "3"})
+        case = submission(ctx, "incomplete", ":", Result(0, ""), path, "original")
+        case.precheck = precheck(path, ctx.deliverables)
+        ctx.collection += (case,)
+        self.publish()
+        result = self.run_stage(count="exit 0")
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["version"], 1)
+        row = result["cases"][-1]
+        self.assertEqual(row["precheck"], case.precheck)
+        self.assertEqual((row["label"], row["actual_label"]), (FAIL, FAIL))
+        self.assertEqual((row["expected"], row["actual"]), ({}, {}))
+        self.assertEqual(result["statistics"]["criteria"]["count"]["compared"], 4)
+        self.assertEqual(result["statistics"]["overall"]["compared"], 5)
+        self.assertEqual([d["phase"] for d in self.calls], ["review", "repair"])
+        for call in self.calls:
+            for field in ("grades", "submissions"):
+                self.assertNotIn(row["solution_id"], {item["solution_id"] for item in call[field]})
+        self.assertFalse(any(e["action"] == "grade" and e["solution_id"] == row["solution_id"]
+                             for e in ctx.history))
+        self.assertEqual(ctx.collection_path.read_bytes(), self.labels)
+
     def test_wrong_item_with_correct_overall_label_is_a_false_positive(self):
         result = self.run_stage(colors="exit 0")
         self.assertEqual(result["rounds"], 1)
-        request, = self.calls
+        request, repair = self.calls
         error, = request["errors"]
         self.assertEqual((error["solution_id"], error["criterion_id"], error["error_type"]),
                          ("solution-003", "colors", "false_positive"))
@@ -122,8 +153,12 @@ class RefinementTests(unittest.TestCase):
     def test_multiple_errors_one_patch_with_qualified_evidence(self):
         result = self.run_stage(count="exit 1", colors="exit 0")
         self.assertEqual(result["rounds"], 1)
-        request, = self.calls
+        request, repair = self.calls
         self.assertEqual({e["error_type"] for e in request["errors"]}, {"false_positive", "false_negative"})
+        self.assertEqual([request["phase"], repair["phase"]], ["review", "repair"])
+        self.assertEqual(set(repair["requests"]), {"count", "colors"})
+        self.assertEqual(len(repair["requests"]["count"]["confirmed"]), 2)
+        self.assertEqual(len(repair["requests"]["colors"]["confirmed"]), 1)
         history, = self.history()["history"]
         self.assertEqual(len(history["decisions"]), len(request["errors"]))
         mapping = json.loads((self.ctx.folder / "solution-map.json").read_text())
@@ -140,54 +175,153 @@ class RefinementTests(unittest.TestCase):
         self.assertNotIn("valid-edit", json.dumps(request))
         self.assertEqual(self.ctx.collection_path.read_bytes(), self.labels)
 
-    def test_continuous_versions_rescore_after_new_disagreements(self):
-        self.edits = [{"colors": self.author.checks["colors"]},
-                      {"count": 'test "$(cat out/count)" = 003'},
-                      {"count": self.author.checks["count"]}]
-        result = self.run_stage(colors="exit 0", count="exit 0")
+    def test_new_disputes_are_reviewed_once_and_confirmed_scores_do_not_regress(self):
+        self.edits = [{"count": 'test "$(cat out/count)" = 003'}, {"count": "exit 0"}]
+        result = self.run_stage(count="exit 0")
         self.assertEqual((result["version"], result["rounds"]), (3, 3))
         rows = self.history()["history"]
-        self.assertEqual([h["base_version"] for h in rows], [0, 1, 2])
-        self.assertTrue(all(h["decision"] == "advanced" for h in rows))
-        self.assertNotEqual(self.calls[1]["verifier"], self.calls[2]["verifier"])
-        self.assertEqual(self.calls[2]["verifier"]["checks"]["count"], rows[1]["patch"]["checks"]["count"])
+        self.assertEqual([h["base_version"] for h in rows], [0, 1, 1])
+        self.assertEqual([h["accepted"] for h in rows], [["count"], [], ["count"]])
+        self.assertIn("count", rows[1]["rejected"])
+        reviews = [item["errors"] for item in self.calls if item["phase"] == "review"]
+        self.assertEqual([[e["solution_id"] for e in batch] for batch in reviews],
+                         [["solution-003", "solution-004"], ["solution-001"]])
+        self.assertEqual(self.calls[-1]["verifier"]["checks"]["count"], rows[0]["patch"]["count"])
+        self.assertEqual(len(self.calls[-1]["requests"]["count"]["confirmed"]), 3)
         self.assertNotIn("valid-edit", json.dumps(self.calls))
         for version in range(4):
-            events = [e for e in self.ctx.history if e["action"] == "grade" and e["version"] == version]
+            events = [e for e in self.ctx.history if e["action"] == "grade" and e["version"] == version
+                      and "/candidate-" not in e["evidence_id"]]
+            if version == 2:
+                self.assertEqual(events, [])  # Rejected. Keep the previous full grades.
+                continue
             self.assertCountEqual([e["solution_id"] for e in events], [f"solution-{i:03d}" for i in range(1, 5)])
             if version:
                 self.assertTrue((self.ctx.folder / f"v{version}/evaluation.json").is_file())
 
-    def test_new_overall_failure_is_carried_into_the_next_round(self):
-        self.edits = [{"colors": self.author.checks["colors"]}]
-        self.ctx.refinement_rounds = 1
-        with self.assertRaises(Problem):
-            self.run_stage(colors="exit 1", count="exit 0")
-        row, = self.history()["history"]
-        self.assertEqual(row["decision"], "advanced")
-        self.assertLess(len(row["errors_after"]), len(row["errors_before"]))
-        self.assertIn("solution-004", [e["solution_id"] for e in row["errors_after"]])
+    def test_past_pass_is_not_a_permanent_constraint_but_current_targets_are(self):
+        self.ctx.refinement_rounds = 3
+        first = 'test "$(cat out/count)" = 003'
+        second = 'test "$(cat out/count)" = 3'
+        self.edits = [{"count": second}, {"count": "exit 1"}, {"count": first}]
+        result = self.run_stage(count=first)
+        a, b, c = self.history()["history"]
+        self.assertEqual(a["accepted"], ["count"])
+        self.assertEqual(b["rejected"]["count"][0]["solution_id"], "solution-002")
+        self.assertEqual(c["accepted"], ["count"])
+        self.assertEqual([d["solution_id"] for log in (a, b, c) for d in log["decisions"]],
+                         ["solution-001", "solution-002"])
+        self.assertEqual(result["version"], 3)
+        self.assertEqual([e["solution_id"] for e in result["errors"]], ["solution-001"])
+        self.assertTrue(result["accepted"])
 
-    def test_invalid_unrelated_and_ineffective_edits_exhaust_exactly_five_attempts(self):
+    def test_fifth_round_new_disagreement_is_preserved_without_sixth_call(self):
+        self.edits = [{"count": "exit 2"}] * 4 + [{"count": 'test "$(cat out/count)" = 003'}]
+        result = self.run_stage(count="exit 0")
+        self.assertTrue(result["accepted"])
+        self.assertEqual((result["version"], result["rounds"]), (5, 5))
+        self.assertEqual([d["phase"] for d in self.calls], ["review"] + ["repair"] * 5)
+        self.assertEqual(result["errors"][0]["solution_id"], "solution-001")
+        self.assertFalse(result["cases"][0]["match"])
+        self.assertEqual(result["statistics"]["criteria"]["count"], dict(compared=4, matched=3))
+        self.assertEqual(result["label_updates"], [])
+
+    def test_invalid_unrelated_and_ineffective_edits_never_become_the_next_base(self):
         self.edits = [{"colors": "exit 1"}, {"foreign": "exit 0"}, {"count": "exit 2"},
-                      {"count": "true"}, {"count": "exit 0"}]
-        with self.assertRaises(Problem) as error:
-            self.run_stage(count="exit 0")
-        self.assertEqual(error.exception.target, "refinement")
-        self.assertEqual(error.exception.evaluation["status"], "failed")
-        self.assertEqual(self.history()["status"], "failed")
-        self.assertEqual(len(self.calls), 5)
+                      {"count": "true"}, {"count": "exit 0"}, {"count": "exit 0"}]
+        result = self.run_stage(count="exit 0")
+        self.assertEqual((result["rounds"], result["version"]), (5, 0))
         self.assertEqual(len([e for e in self.ctx.history if e["action"] == "invalid_response"]), 2)
-        self.assertEqual(self.history()["history"][2]["errors_after"][0]["error_type"], "checker_error")
-        self.assertEqual(self.calls[3]["verifier"]["checks"]["count"]["source"], "exit 2")
-        self.assertEqual(self.history()["version"], 5)
-        self.assertFalse((self.ctx.folder / "final").exists())
+        self.assertEqual(self.history()["history"][0]["decision"], "protocol_error")
+        self.assertIn("count", self.history()["history"][1]["rejected"])
+        self.assertTrue(all(d["verifier"] == self.ctx.initial.files for d in self.calls))
+        self.assertTrue(result["accepted"])
+        self.assertTrue(result["errors"])
 
-    def test_label_only_reproduction_preserves_sources_and_rescores_everyone(self):
+    def test_new_worker_facts_and_rejected_patches_never_reopen_reviewed_pairs(self):
+        grade = evaluation.grade
+
+        def observed(ctx, suite, path, name, target, **kwargs):
+            scores = grade(ctx, suite, path, name, target, **kwargs)
+            workers = [dict(command="first", exit_code=0), dict(command="second", exit_code=1)]
+            if suite != ctx.initial:
+                workers.reverse()
+                if name == "solution-003":
+                    workers.append(dict(command="different", exit_code=1))
+            kwargs["worker_evidence"]["count"] = dict(workers=workers)
+            return scores
+
+        self.edits = [{"count": "true"}, {"count": 'test "$(cat out/count)" != 4'}]
+        with patch.object(evaluation, "grade", side_effect=observed):
+            result = self.run_stage(count="exit 0")
+        review, = [d for d in self.calls if d["phase"] == "review"]
+        self.assertEqual(len(review["errors"]), 2)
+        self.assertEqual(result["version"], 3)
+        self.assertFalse(result["errors"])
+        self.assertEqual(result["label_updates"], [])
+        self.assertEqual(result["cases"][2]["expected"]["count"], FAIL)
+        self.assertEqual(result["cases"][3]["expected"]["count"], FAIL)
+        first, second, final = self.history()["history"]
+        self.assertEqual([len(r["decisions"]) for r in (first, second, final)], [2, 0, 0])
+        self.assertIn("count", first["rejected"])
+        self.assertIn("count", second["rejected"])
+        self.assertEqual(final["accepted"], ["count"])
+        candidate = json.loads((self.ctx.folder / "v1/candidate-1-scores.json").read_text())
+        self.assertEqual(candidate["cases"][2]["observations"]["count"]["workers"][-1]["command"], "different")
+
+    def test_partial_rollback_reexecutes_only_the_surviving_combination(self):
+        self.ctx.refinement_rounds = 1
+        self.edits = [{"colors": "exit 2", "count": self.author.checks["count"]}]
+        result = self.run_stage(colors="exit 0", count="exit 0")
+        log, = self.history()["history"]
+        self.assertEqual(log["accepted"], ["count"])
+        self.assertIn("colors", log["rejected"])
+        self.assertEqual(self.ctx.grader.files["checks"]["colors"], self.ctx.initial.files["checks"]["colors"])
+        self.assertEqual({e["criterion_id"] for e in result["errors"]}, {"colors"})
+        self.assertTrue(result["complete"])
+        self.assertTrue(all(c["evidence_id"] == "v1/" + c["solution_id"] for c in result["cases"]))
+        self.assertEqual(result["cases"], json.loads((self.ctx.folder / "v1/evaluation.json").read_text())["cases"])
+        self.assertTrue(all(c["actual"]["colors"] for c in result["cases"]))
+
+    def test_local_private_data_and_cases_are_part_of_the_accepted_version(self):
+        def revise(data):
+            return fixture_suite({"count": "cmp -s out/count expected || test $(cat out/count) = 003"},
+                                 {"count": {"expected": "3\n"}})
+
+        self.edits = [revise]
+        result = self.run_stage(count="exit 0")
+        self.assertFalse(result["errors"])
+        suite = self.ctx.grader
+        self.assertEqual(suite.files["checks"]["colors"], self.ctx.initial.files["checks"]["colors"])
+        self.assertEqual(suite.files["checks"]["count"]["fixtures"], {"expected": "3\n"})
+        self.assertEqual((suite.folder / "fixtures/count/expected").read_text(), "3\n")
+        self.assertEqual(json.loads((suite.folder / "cases.json").read_text())["count"],
+                         suite.files["checks"]["count"]["cases"])
+
+    def test_merged_score_can_reject_a_single_regression_without_losing_another_fix(self):
+        grade = evaluation.grade
+
+        def regress(ctx, suite, path, name, target, **kwargs):
+            scores = grade(ctx, suite, path, name, target, **kwargs)
+            if suite.folder.name == "suite" and name == "solution-003":
+                scores["colors"] = True
+            return scores
+
+        self.ctx.refinement_rounds = 1
+        with patch.object(evaluation, "grade", side_effect=regress):
+            result = self.run_stage(count="exit 0", colors="exit 0")
+        log, = self.history()["history"]
+        self.assertEqual(log["accepted"], ["count"])
+        self.assertEqual(log["rejected"]["colors"][0]["solution_id"], "solution-003")
+        self.assertEqual(self.ctx.grader.files["checks"]["colors"], self.ctx.initial.files["checks"]["colors"])
+        self.assertTrue(result["complete"])
+        self.assertEqual([e["criterion_id"] for e in result["errors"]], ["colors"])
+
+    def test_label_only_reproduction_preserves_sources_without_rescoring(self):
         case = self.ctx.collection[1]
         case.expected["count"] = FAIL
         self.publish()
-        self.edits = [self.change]
+        self.reviews = [self.change]
         result = self.run_stage()
         self.assertEqual(self.ctx.collection_path.read_bytes(), self.labels)
         self.assertEqual(case.status, FAIL)
@@ -196,7 +330,8 @@ class RefinementTests(unittest.TestCase):
         update, = result["label_updates"]
         self.assertEqual((update["old_label"], update["new_label"], update["refinement_round"]), (FAIL, PASS, 1))
         self.assertEqual(len(result["cases"]), 4)
-        self.assertEqual(len([e for e in self.ctx.history if e["action"] == "grade"]), 8)
+        self.assertEqual(len([e for e in self.ctx.history if e["action"] == "grade"]), 4)
+        self.assertEqual([d["phase"] for d in self.calls], ["review"])
 
     def test_mixed_patch_and_update_keep_unrelated_labels(self):
         self.ctx.collection[3].expected["count"] = PASS
@@ -205,12 +340,11 @@ class RefinementTests(unittest.TestCase):
         def mixed(data):
             one = [e for e in data["errors"] if e["criterion_id"] == "count"]
             reply = self.change(dict(errors=one))
-            reply["verifier_patch"] = dict(checks=dict(colors=dict(type="custom", source=self.author.checks["colors"])))
-            reply["decisions"].extend(verifier_repair({}, [e for e in data["errors"]
+            reply["decisions"].extend(review_decisions([e for e in data["errors"]
                                                            if e["criterion_id"] == "colors"])["decisions"])
             return reply
 
-        self.edits = [mixed]
+        self.reviews = [mixed]
         result = self.run_stage(colors="exit 0")
         self.assertEqual(result["rounds"], 1)
         self.assertEqual(result["label_updates"][0]["new_label"], FAIL)
@@ -221,49 +355,51 @@ class RefinementTests(unittest.TestCase):
             reply = self.change(data)
             for row in reply["decisions"]:
                 row["evidence_ids"] = [next(
-                    e["evidence_ids"][0] for e in data["errors"] if e["solution_id"] == row["solution_id"])]
+                    e["evidence_id"] for e in data["grades"] if e["solution_id"] == row["solution_id"])]
             return reply
 
-        self.edits = [score_only]
-        self.run_stage(count="exit 0")
-        self.assertEqual(self.history()["history"][0]["decision"], "invalid")
+        self.reviews = [score_only]
+        result = self.run_stage(count="exit 0")
+        self.assertIn("correction", self.calls[1])
+        self.assertEqual(result["label_updates"], [])
         self.assertEqual(self.ctx.candidates[3].status, FAIL)
 
     def test_change_removing_last_correct_original_returns_to_solutions(self):
-        self.edits = [self.change]
+        self.reviews = [self.change]
         with self.assertRaises(Problem) as error:
             self.run_stage(count="test $(cat out/count) = 003")
         self.assertEqual(error.exception.target, "solutions")
 
-    def test_unknown_does_not_vote_and_indeterminate_after_edit_is_discarded(self):
+    def test_unknown_does_not_vote_and_indeterminate_after_edit_is_retained(self):
         self.ctx.collection[2].expected["colors"] = UNKNOWN
         self.ctx.collection[1].expected = dict(colors=UNKNOWN, count=FAIL)
         self.publish()
-        self.edits = [self.change]
+        self.reviews = [self.change]
         result = self.run_stage()
-        self.assertEqual(result["discarded"], ["solution-002"])
+        self.assertEqual(result["cases"][1]["label"], UNKNOWN)
         self.assertEqual(result["cases"][1]["expected"]["colors"], UNKNOWN)
         self.assertEqual(len(self.ctx.collection), 4)
-        self.assertEqual(len(self.ctx.candidates), 3)
+        self.assertEqual(len(self.ctx.candidates), 4)
 
     def test_experiment_uses_specific_submission_and_qualified_citation(self):
         def run(data):
             error, = data["errors"]
             return dict(run=[dict(solution_id=error["solution_id"], criterion_id="colors",
-                                  script='cat "$1"', reference="sort -u in/queue")])
+                                  script='test "$#" -eq 0; cat "$SUBMISSION/out/colors" out/count', reference="sort -u in/queue")])
 
-        self.edits = [run]
+        self.reviews = [run]
         self.run_stage(colors="exit 0")
         request = self.calls[1]
         obs, = request["experiments"]
-        self.assertEqual(obs["observation"]["probe"]["output"], "red\n")
+        self.assertEqual(set(obs["observation"]), {"id", "rule", "script", "probe", "reference", "reference_script"})
+        self.assertEqual(obs["observation"]["probe"]["output"], "red\n5\n")
         self.assertEqual(obs["observation"]["reference"]["output"], "blue\nred\n")
         self.assertEqual(obs["observation"]["id"], "v1/solution-003/probe-1")
         self.assertIn(obs["observation"]["id"], request["errors"][0]["evidence_ids"])
         self.assertEqual(self.history()["rounds"], 1)
 
     def test_ambiguity_is_routed_to_planning(self):
-        self.edits = [lambda data: dict(needs_planning=[dict(criterion="count", issue="unclear", impact="tie")])]
+        self.reviews = [lambda data: dict(needs_planning=[dict(criterion="count", issue="unclear", impact="tie")])]
         with self.assertRaises(Problem) as error:
             self.run_stage(count="exit 0")
         self.assertEqual(error.exception.target, "planning")
@@ -275,30 +411,106 @@ class RefinementTests(unittest.TestCase):
     def test_checker_fault_is_attributed_and_repaired(self):
         result = self.run_stage(count="exit 2")
         self.assertEqual(result["rounds"], 1)
-        self.assertEqual({(e["criterion_id"], e["error_type"]) for e in self.calls[0]["errors"]},
+        self.assertEqual({(e["criterion_id"], e["error_type"]) for e in self.calls[0]["requests"]["count"]["problems"]},
                          {("count", "checker_error")})
 
+    def test_unattributed_checker_failure_is_localized_by_isolated_scoring(self):
+        grade = evaluation.grade
+
+        def anonymous(*args, **kwargs):
+            try:
+                return grade(*args, **kwargs)
+            except evaluation.CheckerError as exc:
+                exc.rule = None
+                raise
+
+        with patch.object(evaluation, "grade", side_effect=anonymous):
+            result = self.run_stage(count="exit 2")
+        self.assertTrue(result["complete"])
+        request, = self.calls
+        self.assertEqual(list(request["requests"]), ["count"])
+        self.assertEqual(result["label_updates"], [])
+
+    def test_exhausted_execution_error_routes_only_broken_check_without_private_details(self):
+        self.ctx.refinement_rounds = 1
+        self.edits = [{"count": "exit 2"}]
+        with self.assertRaises(Problem) as error:
+            self.run_stage(count="echo private-replay >&2; exit 2")
+        problem = error.exception
+        self.assertEqual(problem.target, "verifier")
+        self.assertEqual(problem.criterion_ids, ["count"])
+        self.assertIn("count", problem.feedback["issue"])
+        self.assertTrue(problem.feedback["correction"])
+        self.assertNotIn("private-replay", json.dumps(problem.feedback))
+        self.assertNotIn("solution-001", json.dumps(problem.feedback))
+        self.assertFalse(problem.evaluation["complete"])
+        self.assertEqual(problem.evaluation["label_updates"], [])
+        self.assertEqual([call["phase"] for call in self.calls], ["repair"])
+
     def test_unbuildable_patch_is_repaired_in_place_and_costs_one_round(self):
-        self.edits = [{"colors": "return ("}]
+        def broken(data):
+            reply = fixture_suite(self.author.checks, self.author.fixture)
+            reply["checks"]["colors"]["check"]["source"] = "return ("
+            return reply
 
-        def build(ctx, spec, label):
-            if label == "v1/suite":
-                raise Problem("refinement", "colors line 1: unclosed parenthesis")
-            return compile_suite(ctx, spec, label)
-
-        with patch("terminaltaskgenesis.agents.evaluation_refinement.compile_suite", side_effect=build):
-            result = self.run_stage(colors="exit 0")
+        self.edits = [broken]
+        result = self.run_stage(colors="exit 0", count="exit 0")
         self.assertEqual(result["rounds"], 2)
-        self.assertEqual(self.calls[1]["verifier"]["checks"]["colors"]["source"], "return (")
-        self.assertIn("colors line 1", self.calls[1]["previous_refinements"][0]["reason"])
-        self.assertFalse((self.ctx.folder / "v1/evaluation.json").exists())
+        first, second = self.history()["history"]
+        self.assertEqual(first["accepted"], ["count"])
+        self.assertEqual(list(first["rejected"]), ["colors"])
+        self.assertEqual(second["accepted"], ["colors"])
+        self.assertEqual(list(self.calls[-1]["requests"]), ["colors"])
+        request = self.calls[-1]["requests"]["colors"]
+        self.assertEqual(request["rejection"]["candidate"], first["patch"]["colors"])
+        self.assertEqual(request["problems"][0]["error_type"], "false_positive")
+        self.assertIn("colors", request["rejection"]["errors"][0]["detail"])
+        self.assertEqual(json.loads((self.ctx.folder / "v1/evaluation.json").read_text())["version"], 1)
 
     def test_model_outage_does_not_consume_a_round(self):
-        self.edits = [InfrastructureError("unavailable")]
+        self.reviews = [InfrastructureError("unavailable")]
         with self.assertRaises(InfrastructureError):
             self.run_stage(count="exit 0")
         self.assertEqual(self.history()["rounds"], 0)
         self.assertEqual(self.history()["status"], "infrastructure_error")
+        result = EvaluationRefinement().run(self.ctx)
+        self.assertEqual(result["rounds"], 1)
+        self.assertEqual(len([e for e in self.ctx.history if e["action"] == "compare"]), 1)
+
+    def test_interrupted_repair_keeps_completed_review(self):
+        self.edits = [InfrastructureError("transport unavailable")]
+        with self.assertRaises(InfrastructureError):
+            self.run_stage(count="exit 0")
+        self.assertEqual(len(self.history()["active"]["decisions"]), 2)
+        result = EvaluationRefinement().run(self.ctx)
+        self.assertEqual([d["phase"] for d in self.calls], ["review", "repair", "repair"])
+        self.assertEqual(result["rounds"], 1)
+        self.assertEqual(result["errors"], [])
+
+    def test_reentry_restores_confirmed_label_without_asking_the_model(self):
+        self.ctx.collection[1].expected["count"] = FAIL
+        self.publish()
+        self.reviews = [self.change]
+        first = self.run_stage()
+        legal, = first["label_updates"]
+        self.assertEqual(legal["new_label"], PASS)
+        ctx = self.ctx
+        invalid = dict(legal, old_label=PASS, new_label=FAIL, reason="Override to match another score")
+        del invalid["event_id"]
+        invalid["event_id"] = ctx.event("label_update", **invalid)
+        ctx.refinement_history[-1]["label_updates"].append(invalid)
+        ctx.candidates[1].expected["count"] = FAIL
+        ctx.attempt += 1
+        ctx.folder.mkdir()
+        self.calls.clear()
+        second = EvaluationRefinement().run(ctx)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(second["label_updates"], [legal])
+        self.assertEqual(ctx.candidates[1].expected["count"], PASS)
+        self.assertEqual(ctx.collection[1].expected["count"], FAIL)
+        restored, = [e for e in ctx.history if e["action"] == "label_restored"]
+        self.assertEqual(restored["event_id"], invalid["event_id"])
+        self.assertEqual(restored["new_label"], PASS)
 
     def test_docker_outage_is_not_a_failed_submission(self):
         with patch.object(self.ctx.runtime, "execute", side_effect=RuntimeError("offline")):
@@ -309,10 +521,27 @@ class RefinementTests(unittest.TestCase):
 
     def test_cited_review_can_reopen_a_matching_verifier(self):
         feedback = dict(issue="Check count", correction="Enforce the public condition.")
-        self.ctx.feedback = dict(target="refinement", feedback=feedback)
+        self.ctx.feedback = dict(target="refinement", feedback=feedback, criterion_ids=["count"])
         self.edits = [{"count": self.author.checks["count"] + "\n"}]
         self.assertEqual(self.run_stage()["rounds"], 1)
-        self.assertEqual(self.calls[0]["errors"][0]["issue"], feedback)
+        self.assertEqual(self.calls[0]["requests"]["count"]["problems"][0]["issue"], feedback)
+
+    def test_targeted_reentry_does_not_authorize_other_outstanding_repairs(self):
+        self.ctx.refinement_rounds = 1
+        self.edits = [{"colors": "true"}]
+        first = self.run_stage(colors="exit 0")
+        self.assertTrue(first["errors"])
+        self.calls.clear()
+        self.ctx.attempt += 1
+        self.ctx.folder.mkdir()
+        self.ctx.feedback = dict(target="refinement", criterion_ids=["count"],
+                                 feedback=dict(issue="Check count", correction="Apply the public rule."))
+        self.edits = [{"count": self.author.checks["count"] + "\n"}]
+        second = EvaluationRefinement().run(self.ctx)
+        request, = self.calls
+        self.assertEqual(set(request["requests"]), {"count"})
+        self.assertEqual(self.ctx.grader.files["checks"]["colors"], self.ctx.initial.files["checks"]["colors"])
+        self.assertEqual([e["criterion_id"] for e in second["errors"]], ["colors"])
 
     def test_missing_final_label_or_changed_handoff_is_an_upstream_failure(self):
         rows = json.loads(self.labels)

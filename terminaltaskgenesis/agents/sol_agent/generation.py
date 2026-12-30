@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 
 from ...harness import runtime
-from ...harness.core import EVENT_CONTEXT, InfrastructureError, Submission, digest, nonempty, require
+from ...harness.core import EVENT_CONTEXT, TRACE_FILES, InfrastructureError, Submission, digest, nonempty, require
 from ...llm.model import MODEL_REQUESTS
 from .prompts import SOLVE
 
@@ -51,7 +51,7 @@ def shell_script(value):
     return nonempty(value) and "\x00" not in value
 
 
-def execute_script(ctx, name, script, image=None, *, trial=None):
+def execute_script(ctx, name, script, image=None):
     require(shell_script(script), "solutions", "Expected a nonempty POSIX sh script without NUL")
     folder = ctx.folder / name
     if (folder / "solve.sh").exists():
@@ -59,7 +59,7 @@ def execute_script(ctx, name, script, image=None, *, trial=None):
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "solve.sh").write_text(script)
     destination = folder / "artifacts"
-    result = runtime.execute(ctx, image or ctx.image, script, name, candidate=trial or name,
+    result = runtime.execute(ctx, image or ctx.image, script, name, candidate=name,
                              capture=destination, outputs=ctx.artifacts)
     return result, destination
 
@@ -70,21 +70,36 @@ def submission(ctx, name, script, result, folder, role, **details):
 
 
 def attempt(ctx, name):
-    """Adapt the mini-SWE-agent query/action/observation loop to full-script turns."""
-    observations, steps = [], []
-    for remaining in range(ctx.steps, 0, -1):
-        answer = ctx.ask("solution", SOLVE, **public(ctx), remaining=remaining, observations=observations)
-        script = answer["script"]
-        step = f"{name}/step-{len(steps) + 1}"
-        result, folder = execute_script(ctx, step, script, trial=name)
-        observation = dict(script=script, exit_code=result.code, output=result.output)
-        steps.append(dict(**observation, done=answer["done"], artifact_dir=str(folder.relative_to(ctx.root))))
-        ctx.event("step", **steps[-1])
-        if remaining == 1 or (answer["done"] and not result.code):
-            return submission(ctx, name, script, result, folder, "original", steps=steps)
-        observations.append(observation)
+    """A turn starts clean. Keep detailed records only for a completed submission."""
+    observations, steps, files = [], [], []
+    token = TRACE_FILES.set(files)
+    try:
+        for remaining in range(ctx.steps, 0, -1):
+            answer = ctx.ask("solution", SOLVE, **public(ctx), remaining=remaining, observations=observations)
+            command = answer["shell_command"]
+            folder = ctx.folder / name / f"step-{len(steps) + 1}"
+            capture = folder / "artifacts" if answer["done"] else None
+            result = ctx.runtime.execute(ctx.image, command, capture=capture, outputs=ctx.artifacts,
+                                         capture_on_success=True)
+            observation = dict(shell_command=command, exit_code=result.code, output=result.output)
+            observations.append(observation)
+            steps.append(dict(**observation, done=answer["done"]))
+            if answer["done"] and result.code == 0:
+                (folder / "solve.sh").write_text(command)
+                steps[-1]["artifact_dir"] = str(capture.relative_to(ctx.root))
+                for step in steps:
+                    ctx.event("step", **step)
+                return submission(ctx, name, command, result, capture, "original", steps=steps)
+    finally:
+        TRACE_FILES.reset(token)
+
+    for path in files:
+        path.unlink(missing_ok=True)
+    ctx.event("generation_discarded", name=name, turns=ctx.steps)
+    return None
 
 
 def originals(ctx, number):
     names = [f"original-{number}-{i + 1}" for i in range(ctx.solutions)]
-    return parallel(ctx, "solution", [(name, {}, (ctx, name)) for name in names], attempt)
+    results = parallel(ctx, "solution", [(name, {}, (ctx, name)) for name in names], attempt)
+    return [case for case in results if case is not None]

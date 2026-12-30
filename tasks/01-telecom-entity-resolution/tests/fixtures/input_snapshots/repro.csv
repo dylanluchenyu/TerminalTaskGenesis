@@ -1,0 +1,4 @@
+row_id,imsi,pseudonym,line_number,plan
+r2,20,p2,,B
+r1,10,p1,30,A
+r3,,p3,40,C

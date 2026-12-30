@@ -44,6 +44,7 @@ class WireTests(unittest.TestCase):
         good = examples(native)[0]
         for comparison in (
             dict(operator="le"), dict(operator="ge", reference="5"),
+            dict(operator="eq"), dict(operator="eq", reference="literal"),
             dict(operator="eq", reference=2, tolerance=0.5),
             dict(operator="eq", reference=2, justification="unused"),
         ):
@@ -65,13 +66,26 @@ class WireTests(unittest.TestCase):
             for tolerance in ({}, {"tolerance": 0, "justification": "Exact measurement"}):
                 rule = good["task_instruction"]["success_criteria"]["keys"]
                 rule.clear()
-                rule.update(text="Measure", artifact="counts.json", operator=operator, reference=1, **tolerance)
+                rule.update(text="Measure", operator=operator, reference=1, **tolerance)
                 self.assertEqual(decode(encode(good, native), native), good)
         message = encode(good, native)
         entry = message["answer"]["task_instruction"]["initial_state"][0]["value"]
         entry.update(type="directory", content="")
         with self.assertRaises(InvalidResponse):
             validate(strict, message)
+
+    def test_criterion_text_and_file_schemas_have_separate_wire_shapes(self):
+        native = response_schema("planning", {})
+        plan = examples(native)[0]
+        message = encode(plan, native)
+        task = message["answer"]["task_instruction"]
+        self.assertEqual(set(task["success_criteria"][0]["value"]), {"text"})
+        entry = task["deliverables"][0]["value"]
+        self.assertEqual(entry["output_schema"]["type"], "object")
+        self.assertEqual(decode(message, native), plan)
+        entry["type"] = "directory"
+        with self.assertRaises(InvalidResponse):
+            validate(wire_schema(native), message)
 
     def test_paths_are_checked_before_use_and_dotfiles_are_valid(self):
         native = response_schema("planning", {})

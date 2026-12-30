@@ -39,6 +39,17 @@ class DockerConcurrencyTests(unittest.TestCase):
             self.assertEqual((root / "inventory").read_text(), "101")
             self.assertFalse((root / "leaked").exists())
 
+    def test_failed_generation_does_not_copy_partial_files(self):
+        def run(action, *args, **kwargs):
+            self.assertNotEqual(action, "cp")
+            return Result(0, "7" if action == "inspect" else "original error")
+
+        with TemporaryDirectory() as tmp, patch.object(Docker, "cli", side_effect=run):
+            folder = Path(tmp) / "handoff"
+            result = Docker().execute("image", "exit 7", capture=folder, outputs=["file"], capture_on_success=True)
+            self.assertEqual((result.code, result.output), (7, "original error"))
+            self.assertFalse(folder.exists())
+
     def test_copies_only_present_artifacts_and_propagates_transport_failure(self):
         copied = []
 

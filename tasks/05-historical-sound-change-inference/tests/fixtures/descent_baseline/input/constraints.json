@@ -1,0 +1,1 @@
+{"allowed_inheritance":[{"child":"B","parent":"A"},{"child":"C","parent":"B"}],"required_present":[],"forbidden_spread":[],"required_absent":[]}

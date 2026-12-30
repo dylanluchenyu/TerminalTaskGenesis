@@ -1,0 +1,103 @@
+{
+  "deliverables": {
+    "check_undo.py": {
+      "type": "file"
+    }
+  },
+  "runtime_schemas": {
+    "input/recovery_case.json": null,
+    "check_undo.py": null,
+    "output/result.json": {
+      "type": "object",
+      "description": "Checker result for the supplied recovery case.",
+      "properties": {
+        "verdict": {
+          "type": "string",
+          "description": "Whether all undo dependencies are satisfied by the candidate undo subsequence.",
+          "enum": [
+            "valid",
+            "invalid"
+          ]
+        },
+        "first_violation": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Null for a valid schedule; otherwise the earliest unmet dependency encountered while scanning schedule events from index zero.",
+          "properties": {
+            "schedule_index": {
+              "type": "integer",
+              "description": "Zero-based index of the undo event that violates the dependency.",
+              "minimum": 0
+            },
+            "relation": {
+              "type": "string",
+              "description": "Dependency kind: prev_lsn for a backward predecessor or undo_next for a CLR continuation.",
+              "enum": [
+                "prev_lsn",
+                "undo_next"
+              ]
+            },
+            "from_lsn": {
+              "type": "integer",
+              "description": "The newer or CLR LSN that must precede the target."
+            },
+            "to_lsn": {
+              "type": "integer",
+              "description": "The target LSN whose undo was attempted before from_lsn."
+            },
+            "message": {
+              "type": "string",
+              "description": "Short human-readable explanation of the unmet dependency."
+            }
+          },
+          "required": [
+            "schedule_index",
+            "relation",
+            "from_lsn",
+            "to_lsn",
+            "message"
+          ],
+          "additionalProperties": false
+        },
+        "corrected_order": {
+          "type": "array",
+          "description": "Canonical dependency-safe undo order containing every loser-chain LSN exactly once.",
+          "items": {
+            "type": "integer",
+            "description": "Undo record LSN."
+          },
+          "minItems": 1
+        },
+        "batches": {
+          "type": "array",
+          "description": "Topological recovery rounds. Each inner array is sorted ascending and contains the nodes available at the start of that round; inner arrays together contain every undo LSN exactly once.",
+          "items": {
+            "type": "array",
+            "description": "One dependency-safe recovery batch.",
+            "items": {
+              "type": "integer",
+              "description": "Undo record LSN."
+            },
+            "minItems": 1
+          },
+          "minItems": 1
+        },
+        "observation_count": {
+          "type": "integer",
+          "description": "Number of observe events successfully matched, in order, to replay_lsn_trace.",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "verdict",
+        "first_violation",
+        "corrected_order",
+        "batches",
+        "observation_count"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "allowed_inheritance": [
+    {"child": "B", "parent": "A"},
+    {"child": "D", "parent": "B"},
+    {"child": "E", "parent": "A"},
+    {"child": "D", "parent": "E"},
+    {"child": "C", "parent": "B"}
+  ],
+  "required_present": [
+    {"language": "A", "innovation": "i1"},
+    {"language": "B", "innovation": "i1"},
+    {"language": "D", "innovation": "i1"},
+    {"language": "E", "innovation": "i1"},
+    {"language": "B", "innovation": "i2"},
+    {"language": "C", "innovation": "i2"}
+  ],
+  "forbidden_spread": [
+    {"source": "A", "target": "D", "innovation": "i1"}
+  ],
+  "required_absent": [
+    {"language": "C", "innovation": "i1"},
+    {"language": "A", "innovation": "i2"},
+    {"language": "D", "innovation": "i2"}
+  ],
+  "max_histories": 2
+}

@@ -46,7 +46,8 @@ def validate_workspace(work, instruction):
     files, directories = work["files"], work.get("directories", [])
     starters = instruction["initial_state"]
     fixed = {p: item["content"] for p, item in starters.items() if "content" in item}
-    roots = set(map(PurePosixPath, generation_scope(instruction)["directories"]))
+    declared = generation_scope(instruction)["directories"]
+    roots = set(map(PurePosixPath, declared))
     initial, absent = _startup(instruction)
 
     for field, values in (("files", files), ("directories", directories)):
@@ -68,11 +69,12 @@ def validate_workspace(work, instruction):
                                        "excluding new deliverables and runtime outputs")
 
     merged = {**fixed, **files}
-    actual = _tree({**dict.fromkeys(merged, "file"), **dict.fromkeys(directories, "directory")})
+    actual = _tree({**dict.fromkeys([*declared, *directories], "directory"), **dict.fromkeys(merged, "file")})
     for path, kind in initial.items():
         if actual.get(path) != kind:
             field = ["files", str(path)] if kind == "file" else ["directories"]
             raise ReferenceProblem("environment", field, actual.get(path, "absent"), f"{kind} at /app/{path}")
+    directories = sorted(str(path) for path, kind in actual.items() if kind == "directory")
     return {**work, "files": merged, "directories": directories, "runtime_outputs": instruction["runtime_outputs"]}
 
 

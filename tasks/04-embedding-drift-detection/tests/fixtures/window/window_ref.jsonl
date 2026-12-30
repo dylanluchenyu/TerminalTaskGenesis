@@ -1,0 +1,5 @@
+{"topic":"old","snapshot":1,"embedding":[9]}
+{"topic":"ignored","snapshot":3,"embedding":[4]}
+{"topic":"keep","snapshot":5,"embedding":[0]}
+{"topic":"keep","snapshot":5,"embedding":[1]}
+{"topic":"new","snapshot":7,"embedding":[2]}

@@ -1,68 +1,94 @@
-"""Bind each refinement decision and optional experiment to a current discrepancy."""
+"""Separate evidence decisions from the checks authorized for a repair."""
 
+from ...harness.core import FAIL, PASS
 from ...protocols.schemas import (
-    BOOL, COUNT, NULL, PUBLIC, RECORD, S, TEXT, WORKSPACE, arr, choice, obj, optional,
+    BOOL, COUNT, NULL, PUBLIC, RECORD, REPAIR, S, TEXT, WORKSPACE, InvalidResponse, arr, choice, obj, optional,
 )
 from ..initial_verifier.schema import verifier_fields
 from ..plan_agent.schema import ambiguities
-from ..sol_agent.schema import ARTIFACT, OBSERVATION, PROBE, REPLAY, SCRIPT
+from ..sol_agent.schema import ARTIFACT, OBSERVATION, PROBE, REPLAY, SCRIPT, check_probe, probe_schema
 
 
 LABEL = choice(["PASS", "FAIL"])
 STATUS = choice(["PASS", "FAIL", "UNKNOWN"])
 ID = {"anyOf": [TEXT, NULL]}
 LABELS = dict(RECORD, additionalProperties=STATUS)
-GRADE = obj(solution_id=TEXT, expected=LABELS, label=LABEL, actual=dict(RECORD, additionalProperties=BOOL),
+GRADE = obj(solution_id=TEXT, expected=LABELS, label=STATUS, actual=dict(RECORD, additionalProperties=BOOL),
             actual_label={"anyOf": [LABEL, NULL]}, match=BOOL, evidence_id=TEXT,
             failures=dict(RECORD, additionalProperties=obj(reason=TEXT, **OBSERVATION["properties"])))
-ERROR = optional(obj(
-    solution_id=ID, criterion_id=ID, expected=ID, actual=ID, evidence_ids=arr(TEXT, minItems=1),
-    error_type=choice(["false_positive", "false_negative", "contract_error", "checker_error", "review"]),
-    detail=S, issue=RECORD,
-), "detail", "issue")
 JUDGMENT = obj(criterion_id=TEXT, status=STATUS, reason=TEXT, evidence_ids=arr(TEXT))
 JUDGE = obj(judge_id=COUNT, results=arr(JUDGMENT), replay=obj(id=TEXT, **REPLAY["properties"]),
             experiments=arr(PROBE))
 SUBMISSION = obj(solution_id=TEXT, solution=SCRIPT, artifacts=dict(RECORD, additionalProperties=ARTIFACT),
-                 criterion_labels=LABELS, overall_label=LABEL, judge_results=arr(JUDGE),
+                 criterion_labels=LABELS, overall_label=STATUS, judge_results=arr(JUDGE),
                  execution_evidence=obj(id=TEXT, **OBSERVATION["properties"]))
-INPUT = obj(task_instruction=PUBLIC["task_instruction"], workspace=obj(**WORKSPACE), verifier=RECORD,
-            submissions=arr(SUBMISSION), grades=arr(GRADE), errors=arr(ERROR, minItems=1),
-            previous_refinements=arr(obj(version=COUNT, decision=TEXT, reason=S, patch=RECORD,
-                                         decisions=arr(RECORD), label_updates=arr(RECORD))),
-            experiments=arr(obj(solution_id=TEXT, observation=PROBE)), remaining=COUNT)
+COMMON = dict(task_instruction=PUBLIC["task_instruction"], workspace=obj(**WORKSPACE), verifier=RECORD,
+              submissions=arr(SUBMISSION), grades=arr(GRADE), remaining=COUNT,
+              experiments=arr(obj(solution_id=TEXT, observation=PROBE)))
+LABEL_BY_OUTCOME = {"reproduced": FAIL, "not_reproduced": PASS}
+CITATIONS = arr(TEXT, minItems=1)
+OBSERVED = obj(evidence_id=TEXT, attempt=COUNT, version=COUNT, observation=RECORD)
+DISPUTE = obj(
+    solution_id=TEXT, criterion_id=TEXT, expected=LABEL, actual=LABEL,
+    error_type=choice(["false_positive", "false_negative"]), fail_source=choice(["judge", "verifier"]),
+    claim=arr(TEXT, minItems=1), evidence_ids=CITATIONS, observations=arr(OBSERVED),
+)
+PROBLEM = optional(obj(
+    solution_id=ID, criterion_id=TEXT, expected=ID, actual=ID, evidence_ids=arr(TEXT),
+    error_type=choice(["false_positive", "false_negative", "contract_error", "checker_error", "review"]),
+    detail=S, issue=REPAIR, diagnostic=RECORD,
+), "detail", "issue", "diagnostic")
+GROUP = optional(obj(
+    problems=arr(PROBLEM, minItems=1),
+    confirmed=arr(obj(solution_id=TEXT, expected=LABEL, reason=TEXT, evidence_ids=CITATIONS,
+                      observations=arr(OBSERVED))),
+    rejection=obj(candidate=RECORD, errors=arr(PROBLEM, minItems=1)),
+), "rejection")
+INPUT = {"anyOf": [
+    obj(phase=choice(["review"]), errors=arr(DISPUTE, minItems=1), **COMMON),
+    obj(phase=choice(["repair"]), requests=dict(RECORD, minProperties=1, additionalProperties=GROUP), **COMMON),
+]}
+
+
+def pair(item):
+    return item["solution_id"], item["criterion_id"]
 
 
 def replies(inputs, defs):
-    fields = verifier_fields(inputs, defs, revision=True)
-    checks = fields["checks"]["properties"]
-    decisions, updates, probes, example = [], [], [], []
-    allowed = {}
+    ids = inputs["task_instruction"]["success_criteria"]
+    if inputs["phase"] == "repair":
+        keys = inputs["requests"].keys()
+        if not keys or not keys <= ids.keys():
+            raise ValueError("Repair requires authorized public criterion IDs")
+        return [obj(**verifier_fields(inputs, defs, ids=keys)), ambiguities(ids)]
+    if inputs["phase"] != "review" or not inputs["errors"]:
+        raise ValueError("Expected review of a nonempty set of disputes")
+    decisions, probes, example = [], [], []
     for error in inputs["errors"]:
-        name, key = error["solution_id"], error["criterion_id"]
-        if key is None:
-            allowed.update(checks)
-        elif key in checks:
-            allowed[key] = checks[key]
-        pair = dict(solution_id=choice([name]) if name else NULL, criterion_id=choice([key]) if key else NULL)
-        if error["error_type"] in ("false_positive", "false_negative"):
-            outcomes = ["reproduced", "not_reproduced", "unresolved", "checker_error"]
-            updates.append(obj(**pair, new_label=choice([error["actual"]])))
-            probes.append(optional(obj(**pair, script=SCRIPT, reference=SCRIPT), "reference"))
-        else:
-            outcomes = ["repair", "unresolved"]
+        name, key = pair(error)
+        if key not in ids or error["error_type"] not in ("false_positive", "false_negative"):
+            raise ValueError("Review requires a public scoring disagreement")
+        target = dict(solution_id=choice([name]), criterion_id=choice([key]))
         refs = error["evidence_ids"]
-        decisions.append(obj(**pair, outcome=choice(outcomes), reason=TEXT,
+        decisions.append(obj(**target, outcome=choice(LABEL_BY_OUTCOME), reason=TEXT,
                              evidence_ids=arr(choice(refs), minItems=1)))
-        example.append(dict(solution_id=name, criterion_id=key, outcome="unresolved",
-                            reason="Insufficient evidence", evidence_ids=refs[:1]))
-
-    fields["checks"] = optional(obj(**allowed), *allowed)
-    patch = optional(obj(**fields), "helpers", "fixtures")
-    labels = arr({"anyOf": updates}, examples=[[]]) if updates else arr(NULL, maxItems=0)
+        probes.append(probe_schema(inputs["task_instruction"], **target))
+        example.append(dict(solution_id=name, criterion_id=key, outcome="not_reproduced",
+                            reason="The observed behavior is permitted.", evidence_ids=refs[:1]))
     findings = arr({"anyOf": decisions}, minItems=len(decisions), maxItems=len(decisions), examples=[example])
-    result = optional(obj(verifier_patch=patch, label_updates=labels, decisions=findings), "verifier_patch")
-    options = [result]
-    if probes and inputs.get("remaining"):
+    options = [obj(decisions=findings)]
+    if inputs.get("remaining"):
         options.append(obj(run=arr({"anyOf": probes}, minItems=1, maxItems=len(probes))))
-    return [*options, ambiguities(checks)]
+    return [*options, ambiguities(ids)]
+
+
+def check_reply(inputs, reply):
+    for field in ("decisions", "run"):
+        if field in reply:
+            pairs = list(map(pair, reply[field]))
+            if len(pairs) != len(set(pairs)):
+                raise InvalidResponse("Each disputed pair may appear only once", reply, dict(
+                    kind="reference", field=[field], actual=pairs, expected="Unique disputed pairs",
+                ))
+    for index, request in enumerate(reply.get("run", [])):
+        check_probe(inputs["task_instruction"], request, reply, index)

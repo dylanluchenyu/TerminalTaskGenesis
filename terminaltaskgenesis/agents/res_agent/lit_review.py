@@ -9,32 +9,38 @@ from ...harness.core import Problem, nonempty, require, save
 from .prompts import MATERIAL_SCORE, SEARCH
 
 
-def initial_search(topic_description):
-    """The upstream topic mode uses the topic itself to seed the bank."""
-    return {"query": web.normalize_query(topic_description.lower().strip())}
-
-
-def next_query(ctx, grounding_materials, past_queries):
+def next_query(ctx, communities):
     return ctx.ask(
-        "search", SEARCH, topic=ctx.topic, grounding_materials=grounding_materials,
-        past_queries=list(past_queries), sites=sorted(web.DOC_HOSTS), feedback=ctx.repair_reason,
+        "search", SEARCH, topic=ctx.topic, grounding_materials=ranked(ctx.material_bank)[:ctx.research.top_k],
+        past_queries=list(ctx.queries), sites=sorted(web.DOC_HOSTS), feedback=ctx.repair_reason,
+        communities={key: item["name"] for key, item in communities.items()},
     )
 
 
+def search_key(item):
+    if item["channel"] == "docs":
+        return item["channel"], item["url"]
+    try:
+        query = web.normalize_query(item["query"])
+    except ValueError:
+        # The search runner records invalid queries without dropping the other requests.
+        query = item["query"]
+    return item["channel"], item.get("site"), query.casefold()
+
+
 def dedup_material_bank(sorted_material_bank):
-    """Keep each distinct record once. Documentation titles are hostnames."""
-    idx_to_remove = set()
-    for i in reversed(range(len(sorted_material_bank))):
-        for j in range(i):
-            a, b = sorted_material_bank[i], sorted_material_bank[j]
-            if a["url"].strip() == b["url"].strip() or a["text"] == b["text"]:
-                idx_to_remove.add(i)
-                break
-            if a["site"] == b["site"] and a["site"] in ("github", "stackoverflow") and a.get("title"):
-                if "".join(a["title"].lower().split()) == "".join(b.get("title", "").lower().split()):
-                    idx_to_remove.add(i)
-                    break
-    return [material for i, material in enumerate(sorted_material_bank) if i not in idx_to_remove]
+    """Keep the first record per work, independent of the route used to find it."""
+    kept, seen = [], set()
+    for item in sorted_material_bank:
+        keys = {("url", item["url"].strip()), ("text", item["text"])}
+        if item.get("doi"):
+            keys.add(("doi", item["doi"].casefold()))
+        if item.get("channel") in ("github", "stackexchange", "crossref") and item.get("title"):
+            keys.add(("title", item["site"], "".join(item["title"].casefold().split())))
+        if not seen.intersection(keys):
+            kept.append(item)
+            seen.update(keys)
+    return kept
 
 
 def local_materials(paths):
@@ -70,6 +76,13 @@ def collect_materials(ctx):
     reason = "round_limit"
     try:
         score_new(ctx)
+        seen = {search_key(item) for q in all_queries for item in q["searches"]}
+        communities = {}
+        if not ctx.sources and len(bank) < cfg.max_materials:
+            try:
+                communities = web.communities()
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                ctx.event("search_catalog_error", channel="stackexchange", error=str(exc))
         for _ in range(cfg.max_rounds):
             if len(bank) >= cfg.max_materials:
                 reason = "material_limit"
@@ -77,34 +90,28 @@ def collect_materials(ctx):
             if ctx.sources:
                 report = {"sources": local_materials(ctx.sources)}
             else:
-                if not all_queries:
-                    request = initial_search(ctx.topic)
-                else:
-                    grounding_materials = ranked(bank)[:cfg.top_k]
-                    request = next_query(ctx, grounding_materials, all_queries)
+                request = next_query(ctx, communities)
                 if "stop" in request:
                     reason = request["stop"]
                     break
-                query = web.normalize_query(request["query"])
-                manual = request.get("documentation", "").strip()
-                previous = {q["query"].casefold() for q in all_queries}
-                if manual and manual in {q["documentation"] for q in all_queries}:
-                    manual = ""
-                if query.casefold() in previous:
-                    if not manual:
-                        reason = "duplicate_query"
-                        break
-                    report = web.search(query, manual, manual_only=True)
-                else:
-                    report = web.search(query, manual)
+                searches = []
+                for item in request["searches"]:
+                    key = search_key(item)
+                    if key not in seen:
+                        seen.add(key)
+                        searches.append(item)
+                if not searches:
+                    reason = "duplicate_query"
+                    break
+                report = web.search(searches, communities)
                 observation = dict(
-                    query=query, documentation=manual, retrieved=report.get("retrieved"),
+                    searches=searches, retrieved=report.get("retrieved"),
                     requests=report.get("requests", {}), errors=report.get("errors", {}),
                     counts=dict(Counter(m["site"] for m in report["sources"])), new_ids=[],
                 )
                 all_queries.append(observation)
                 ctx.event(
-                    "search", query=query, documentation=manual,
+                    "search", searches=searches,
                     sources=[s["url"] for s in report["sources"]], errors=observation["errors"],
                 )
 
@@ -141,7 +148,6 @@ def collect_materials(ctx):
         sorted_data = ranked(bank)
         save(ctx.folder / "research.json", dict(
             queries=all_queries, sources=sorted_data, stop_reason=reason,
-            query=all_queries[-1]["query"] if all_queries else None,
         ))
         ctx.event("retrieval_stop", reason=reason, size=len(bank))
     require(sorted_data, "research", "No usable material was retrieved")
