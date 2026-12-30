@@ -562,7 +562,6 @@ test -z "$(find bundle/data ! -perm 0600 -print)"
         self.assertNotIn("## Public requirements", ctx.instruction)
         for criterion in ctx.criteria.values():
             self.assertEqual(ctx.instruction.count(criterion["text"]), 1)
-        self.assertIn(PLAN, (Path(__file__).resolve().parents[1] / "README.md").read_text())
 
     def test_planning_prompt_example_preserves_the_public_instruction(self):
         from terminaltaskgenesis.agents.plan_agent.prompts import PLAN

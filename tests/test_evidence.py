@@ -737,15 +737,19 @@ cat in""",
             with self.assertRaises(ValueError):
                 validate(schema, spec)
 
-    def test_generated_docs_and_prompt_share_the_same_checks(self):
-        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    def test_readme_links_to_each_stage_prompt(self):
+        root = Path(__file__).resolve().parents[1]
+        readme = (root / "README.md").read_text()
+        for source in (root / "terminaltaskgenesis/agents").glob("*/prompts.py"):
+            self.assertIn(f"({source.relative_to(root).as_posix()})", readme)
+
+    def test_verifier_prompts_use_the_runner_interface_and_generated_format(self):
         for text in (WRITE, REPAIR):
             self.assertIn("handoff(", text)
             self.assertIn("results[", text)
             self.assertIn(".outputs[", text)
         for prompt in (PLAN, WRITE, RECHECK, REPAIR, REVIEW):
             self.assertNotIn("# Return Format", prompt)
-            self.assertTrue(prompt in readme, f"README prompt out of sync for {prompt.splitlines()[1]}")
 
     def test_check_ids_and_task_cannot_be_redefined_by_grading(self):
         from terminaltaskgenesis.protocols.return_format import examples

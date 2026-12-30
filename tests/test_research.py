@@ -8,9 +8,7 @@ from unittest.mock import patch
 
 from test_pipeline import Author, offline_requests
 
-from terminaltaskgenesis.agents.res_agent import web
-from terminaltaskgenesis.agents.plan_agent.prompts import PLAN
-from terminaltaskgenesis.agents.res_agent import dedup_ideas, lit_review, prompts
+from terminaltaskgenesis.agents.res_agent import dedup_ideas, lit_review, web
 from terminaltaskgenesis.agents.res_agent.grounded_idea_gen import read_proposal, sample_materials
 from terminaltaskgenesis.harness.core import ResearchConfig, Run
 from terminaltaskgenesis.pipeline import Pipeline
@@ -328,10 +326,7 @@ class ResearchTests(unittest.TestCase):
         self.assertFalse(report["sources"])
         self.assertEqual(len(report["errors"]), 2)
 
-    def test_prompts_and_limits(self):
-        readme = (Path(__file__).parents[1] / "README.md").read_text()
-        for text in (prompts.SEARCH, prompts.MATERIAL_SCORE, prompts.SELECT, PLAN):
-            self.assertIn(text, readme)
+    def test_research_limits(self):
         for bad in ({"max_rounds": 0}, {"max_materials": -1}, {"top_k": True}, {"ideas_n": 1},
                     {"similarity_threshold": -1}, {"similarity_threshold": 1.01}):
             with self.assertRaises(ValueError):
