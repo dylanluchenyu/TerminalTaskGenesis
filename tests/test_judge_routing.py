@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 from test_pipeline import Author, FixtureRuntime, fixture_suite, offline_requests, retry_review, review_decisions
 from terminaltaskgenesis.agents.plan_agent import PlanningAgent
-from terminaltaskgenesis.harness.core import FAIL, PASS
+from terminaltaskgenesis.harness.core import FAIL, PASS, InfrastructureError
 from terminaltaskgenesis.pipeline import Pipeline
 
 
@@ -51,6 +51,66 @@ class JudgeRoutingTests(unittest.TestCase):
             correction=f"Review the {target} handoff against the specified count.",
         )
         return review
+
+    def test_judge_probe_is_ephemeral_and_leaves_only_the_final_review(self):
+        marker = "temporary-audit-observation"
+
+        def review(data):
+            if len(self.reviews) == 1:
+                name = data["submissions"][0]["solution_id"]
+                return dict(run=[dict(solution_id=name, criterion_id="count", script="printf " + marker)])
+            experiment, = data["experiments"]
+            self.assertEqual(experiment["observation"]["probe"]["output"], marker)
+            self.assertEqual(experiment["solution_id"], data["submissions"][0]["solution_id"])
+            return dict(decision=PASS, finding=None)
+
+        self.review = review
+        result = self.pipeline.run(max_tasks=1)
+        self.assertEqual(result["result"], "exported")
+        self.assertEqual(len(self.reviews), 2)
+        events = [e for e in self.pipeline.ctx.history if e["stage"] == "judge"]
+        self.assertEqual(sum(e["action"] == "review" for e in events), 1)
+        self.assertFalse(any(e["action"] in ("experiment", "command", "result") for e in events))
+        for path in self.out.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(marker.encode(), path.read_bytes(), str(path))
+
+    def test_audit_probe_timeout_discards_private_data_without_a_verdict(self):
+        from subprocess import TimeoutExpired
+        from unittest.mock import patch
+
+        self.review = lambda data: dict(run=[dict(solution_id=data["submissions"][0]["solution_id"],
+                                                  criterion_id="count", script="echo private-command")])
+        with patch("terminaltaskgenesis.agents.trajectory_judge.experiment",
+                   side_effect=TimeoutExpired("private-command", 10)):
+            with self.assertRaises(InfrastructureError):
+                self.pipeline.run(max_tasks=1)
+        self.assertFalse((self.out / "exported").exists())
+        self.assertNotIn("private-command", json.dumps(self.pipeline.ctx.history))
+        self.assertFalse(any(e["action"] == "review" for e in self.pipeline.ctx.history))
+
+    def test_no_passing_original_routes_to_a_scoped_verifier_repair(self):
+        self.author.initial = dict(self.author.checks, count="test ! -e out/count")
+        self.pipeline.ctx.refinement_rounds = 0
+
+        def review(data):
+            if len(self.reviews) == 1:
+                self.assertEqual(data["acceptance"]["failure"]["kind"], "no_passing_original")
+                self.assertTrue(all(r["actual_label"] == FAIL for r in data["evaluation"]["cases"]))
+                reply = self.retry(data, "verifier", "invalid_evaluation")
+                reply["finding"]["criterion_ids"] = ["count"]
+                self.author.initial = self.author.checks
+                return reply
+            self.assertTrue(data["acceptance"]["passed"])
+            return dict(decision=PASS, finding=None)
+
+        self.review = review
+        result = self.pipeline.run(max_tasks=1, retries=1)
+        self.assertEqual(result["result"], "exported", result)
+        _, retry = [data for role, data in self.author.calls if role == "verifier"]
+        self.assertEqual(retry["criterion_ids"], ["count"])
+        self.assertEqual(set(retry["previous"]["checks"]), {"count"})
+        self.assertEqual(sum(e["action"] == "solution_collection" for e in self.pipeline.ctx.history), 1)
 
     def test_planning_returns_to_research_without_an_intermediate_judge(self):
         feedback = dict(issue="The proposed input and operation contradict each other.",

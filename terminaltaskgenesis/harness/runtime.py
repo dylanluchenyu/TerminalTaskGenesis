@@ -205,13 +205,15 @@ def build(ctx, folder, label, fresh=False):
     return image
 
 
-def execute(ctx, image, script, label, *, candidate=None, **kwargs):
-    ctx.event("command", label=label, command=script, image=image)
+def execute(ctx, image, script, label, *, candidate=None, silent=False, **kwargs):
+    if not silent:
+        ctx.event("command", label=label, command=script, image=image)
     try:
         result = ctx.runtime.execute(image, script, **kwargs)
     except subprocess.TimeoutExpired as exc:
         # A different worker may have logged the latest command.
         exc.execution_label = label
         raise
-    ctx.event("result", label=label, candidate=candidate, exit_code=result.code, output=result.output)
+    if not silent:
+        ctx.event("result", label=label, candidate=candidate, exit_code=result.code, output=result.output)
     return result

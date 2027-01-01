@@ -80,7 +80,8 @@ class RefinementTests(unittest.TestCase):
         return dict(decisions=[
             dict(solution_id=e["solution_id"], criterion_id=e["criterion_id"],
                  outcome="reproduced" if e["expected"] == PASS else "not_reproduced",
-                 evidence_ids=e["evidence_ids"][:1], reason="Checked the actual handoff")
+                 evidence_ids=e["evidence_ids"][:1], reason="Checked the actual handoff",
+                 diagnosis=dict(issue="The judge misread the result.", correction="Use the observed count."))
             for e in data["errors"]
         ])
 
@@ -175,6 +176,34 @@ class RefinementTests(unittest.TestCase):
         self.assertNotIn("valid-edit", json.dumps(request))
         self.assertEqual(self.ctx.collection_path.read_bytes(), self.labels)
 
+    def test_pair_diagnoses_and_failed_candidate_details_survive_local_retry(self):
+        def diagnose(data):
+            reply = review_decisions(data["errors"])
+            for decision in reply["decisions"]:
+                decision["diagnosis"] = dict(
+                    issue=f"Comparison discards {decision['solution_id']} evidence.",
+                    correction="Use the supplied data and accept equivalent numeric representations.",
+                )
+            return reply
+
+        self.reviews = [diagnose]
+        self.edits = [{"count": 'test "$(cat out/count)" = 003'}]
+        report = self.run_stage(count="exit 1")
+        self.assertEqual(report["errors"], [])
+        review, initial, retry = self.calls
+        decisions = diagnose(review)["decisions"]
+        self.assertEqual(len(decisions), 2)
+        for request in (initial, retry):
+            group = request["requests"]["count"]
+            for finding, entry in zip(decisions, group["confirmed"], strict=True):
+                for key in ("solution_id", "diagnosis", "reason", "evidence_ids"):
+                    self.assertEqual(entry[key], finding[key])
+        rejected, = retry["requests"]["count"]["rejection"]["errors"]
+        self.assertEqual(rejected["solution_id"], "solution-001")
+        self.assertTrue(rejected["detail"])
+        self.assertEqual([d["diagnosis"] for d in self.history()["history"][0]["decisions"]],
+                         [d["diagnosis"] for d in decisions])
+
     def test_new_disputes_are_reviewed_once_and_confirmed_scores_do_not_regress(self):
         self.edits = [{"count": 'test "$(cat out/count)" = 003'}, {"count": "exit 0"}]
         result = self.run_stage(count="exit 0")
@@ -213,12 +242,15 @@ class RefinementTests(unittest.TestCase):
                          ["solution-001", "solution-002"])
         self.assertEqual(result["version"], 3)
         self.assertEqual([e["solution_id"] for e in result["errors"]], ["solution-001"])
-        self.assertTrue(result["accepted"])
+        self.assertEqual(result["cases"][1]["actual_label"], PASS)  # Only a mutation passes.
+        self.assertEqual(result["status"], "complete")
+        self.assertFalse(result["accepted"])
 
     def test_fifth_round_new_disagreement_is_preserved_without_sixth_call(self):
         self.edits = [{"count": "exit 2"}] * 4 + [{"count": 'test "$(cat out/count)" = 003'}]
         result = self.run_stage(count="exit 0")
-        self.assertTrue(result["accepted"])
+        self.assertTrue(result["complete"])
+        self.assertFalse(result["accepted"])  # The only eligible original still fails.
         self.assertEqual((result["version"], result["rounds"]), (5, 5))
         self.assertEqual([d["phase"] for d in self.calls], ["review"] + ["repair"] * 5)
         self.assertEqual(result["errors"][0]["solution_id"], "solution-001")
@@ -387,9 +419,14 @@ class RefinementTests(unittest.TestCase):
             return dict(run=[dict(solution_id=error["solution_id"], criterion_id="colors",
                                   script='test "$#" -eq 0; cat "$SUBMISSION/out/colors" out/count', reference="sort -u in/queue")])
 
-        self.reviews = [run]
+        self.reviews = [run, run]
         self.run_stage(colors="exit 0")
-        request = self.calls[1]
+        first, request, last, repair = self.calls
+        self.assertEqual([r["remaining"] for r in (first, request, last)], [2, 1, 0])
+        self.assertEqual(repair["experiments"], last["experiments"])
+        self.assertEqual(self.history()["experiments"], last["experiments"])
+        events = [e for e in self.ctx.history if e["action"] == "experiment"]
+        self.assertEqual([e["id"] for e in events], [p["observation"]["id"] for p in last["experiments"]])
         obs, = request["experiments"]
         self.assertEqual(set(obs["observation"]), {"id", "rule", "script", "probe", "reference", "reference_script"})
         self.assertEqual(obs["observation"]["probe"]["output"], "red\n5\n")
@@ -397,6 +434,41 @@ class RefinementTests(unittest.TestCase):
         self.assertEqual(obs["observation"]["id"], "v1/solution-003/probe-1")
         self.assertIn(obs["observation"]["id"], request["errors"][0]["evidence_ids"])
         self.assertEqual(self.history()["rounds"], 1)
+
+    def test_upstream_blocker_stops_review_without_updating_labels_or_choosing_a_target(self):
+        def blocked(data):
+            error = next(e for e in data["errors"] if e["criterion_id"] == "colors")
+            return dict(blocker=dict(criterion_id="colors", issue="Required source unavailable.",
+                                     impact="Cannot establish the expected set.",
+                                     evidence_ids=error["evidence_ids"][:1]))
+
+        self.reviews = [blocked]
+        with self.assertRaises(Problem) as caught:
+            self.run_stage(colors="exit 0")
+        self.assertEqual(caught.exception.target, "refinement")
+        self.assertFalse(caught.exception.evaluation["accepted"])
+        self.assertEqual(caught.exception.evaluation["label_updates"], [])
+        self.assertFalse(self.history()["history"])
+        event, = [e for e in self.ctx.history if e["action"] == "refinement_blocker"]
+        for key, value in blocked(self.calls[0])["blocker"].items():
+            self.assertEqual(event[key], value)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_repair_blocker_cites_only_evidence_from_the_affected_check(self):
+        def blocked(data):
+            group = data["requests"]["colors"]
+            return dict(blocker=dict(criterion_id="colors", issue="The starter conflicts with the instruction.",
+                                     impact="Cannot infer required colors.", evidence_ids=group["confirmed"][0]["evidence_ids"]))
+
+        self.edits = [lambda data: dict(blocker=dict(blocked(data)["blocker"], evidence_ids=["unissued"])),
+                      blocked]
+        with self.assertRaises(Problem) as caught:
+            self.run_stage(colors="exit 0")
+        self.assertEqual(caught.exception.target, "refinement")
+        self.assertEqual([c["phase"] for c in self.calls], ["review", "repair", "repair"])
+        self.assertIn("correction", self.calls[-1])
+        self.assertEqual(len(self.history()["history"][0]["decisions"]), 1)
+        self.assertEqual(len([e for e in self.ctx.history if e["action"] == "refinement_blocker"]), 1)
 
     def test_ambiguity_is_routed_to_planning(self):
         self.reviews = [lambda data: dict(needs_planning=[dict(criterion="count", issue="unclear", impact="tie")])]

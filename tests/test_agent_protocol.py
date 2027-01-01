@@ -145,6 +145,22 @@ class CodexInputTests(unittest.TestCase):
         self.assertEqual(gate.slot.call_count, 5)
         self.assertEqual([call.args[0] for call in gate.defer.call_args_list], [90, 180])
 
+    def test_audit_initial_timeout_preserves_a_resumable_request(self):
+        from terminaltaskgenesis.agents.trajectory_judge import TrajectoryJudge
+
+        answer = dict(decision="RESEARCH", finding=None)
+        self.cli_transport("timeout", "timeout", "timeout", answer)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = Run(root, "test", codex_cli.CodexCLI(root, "test"), Mock())
+            ctx.folder.mkdir()
+            ctx.stage = "planning"
+            ctx.event("failure", target="planning", reason="Missing definition")
+            with self.assertRaises(InfrastructureError):
+                TrajectoryJudge().run(ctx, None)
+            checkpoint, = (root / "calls").glob("*/checkpoint.json")
+            self.assertEqual(ctx.model.resume(checkpoint), answer)
+
     def test_cli_resume_appends_only_the_exhausted_request(self):
         first = dict(shell_command="ls", done=False)
         done = dict(shell_command="printf ok", done=True)
@@ -331,9 +347,11 @@ class AgentProtocolTests(unittest.TestCase):
         active = response_schema("refinement", inputs)
         final = response_schema("refinement", dict(inputs, remaining=0))
         decision = dict(solution_id=first["solution_id"], criterion_id="Max", outcome="reproduced",
-                        reason="Above the limit.", evidence_ids=first["evidence_ids"])
+                        reason="Above the limit.", evidence_ids=first["evidence_ids"],
+                        diagnosis=dict(issue="Missing upper limit.", correction="Check the maximum."))
         other = dict(solution_id=second["solution_id"], criterion_id="Result-A", outcome="not_reproduced",
-                     reason="The file exists.", evidence_ids=second["evidence_ids"])
+                     reason="The file exists.", evidence_ids=second["evidence_ids"],
+                     diagnosis=dict(issue="Judge checked a different path.", correction="Use the declared path."))
         probe = dict(solution_id=first["solution_id"], criterion_id="Max", script="cat out")
         for step in (probe, dict(probe, reference="echo 2")):
             request = dict(run=[step])
@@ -344,7 +362,8 @@ class AgentProtocolTests(unittest.TestCase):
         self.assertEqual(decode(encode(reply, final), final), reply)
         for invalid in (dict(criterion_id="Result-A"), dict(solution_id=second["solution_id"]),
                         dict(evidence_ids=[]), dict(evidence_ids=["unseen"]), dict(evidence_ids=[1]),
-                        dict(evidence_ids=other["evidence_ids"]), dict(outcome="unresolved"), dict(reason=" ")):
+                        dict(evidence_ids=other["evidence_ids"]), dict(outcome="unresolved"), dict(reason=" "),
+                        dict(diagnosis={}), dict(diagnosis=dict(issue="Issue", correction=" "))):
             bad = dict(decisions=[other, dict(decision, **invalid)])
             with self.subTest(invalid=invalid):
                 with self.assertRaises(InvalidResponse):

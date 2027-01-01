@@ -1,4 +1,4 @@
-"""The trajectory judge reviews only existing events and the current task's evidence."""
+"""Audit the current task, its acceptance gate and the optional private probe round."""
 
 from copy import deepcopy
 from pathlib import Path
@@ -142,8 +142,22 @@ class TrajectoryJudgeTests(unittest.TestCase):
             ctx.candidates.append(Submission(name, ":", folder, {"old": label}, {}, 0, "original"))
             rows.append(dict(solution_id=key, label=label, actual_label=FAIL, match=label == FAIL,
                              expected={"old": label}, actual={"old": False}))
-        errors = [dict(error_type="false_negative", solution_id="s1", criterion_id="old")]
+        errors = [dict(error_type="false_positive", solution_id="s2", criterion_id="old")]
         evaluation = dict(complete=True, cases=rows, mapping=mapping, errors=errors, rounds=5, version=5)
+        # A historical accepted flag must not authorize export when all actual scores fail.
+        self.assertFalse(accepted(ctx, evaluation))
+        self.model.return_value = dict(decision="RESEARCH", finding=None)
+        TrajectoryJudge().run(ctx, dict(evaluation, accepted=True))
+        blocked = self.model.call_args.args[2]
+        self.assertEqual(blocked["acceptance"]["failure"]["kind"], "no_passing_original")
+        self.assertFalse(blocked["evaluation"]["accepted"])
+        with self.assertRaises(InvalidResponse):
+            validate(response_schema("judge", blocked), dict(decision="PASS", finding=None))
+
+        # A genuinely passing original permits export despite another row's false positive.
+        for row in rows[:2]:
+            row.update(actual={"old": True}, actual_label=PASS, match=row["label"] == PASS)
+        ctx.stage = "refinement"
         self.assertTrue(accepted(ctx, evaluation))
         self.assertFalse(accepted(ctx, dict(evaluation, complete=False)))
         self.assertFalse(accepted(ctx, dict(evaluation, cases=rows[:-1])))
@@ -153,7 +167,7 @@ class TrajectoryJudgeTests(unittest.TestCase):
         stale["cases"][2].update(expected={"old": FAIL}, label=FAIL)
         self.assertFalse(accepted(ctx, stale))
         stale = deepcopy(evaluation)
-        for actual in ({}, {"old": 0}, {"old": None}, {"old": True}):
+        for actual in ({}, {"old": 0}, {"old": None}, {"old": False}):
             stale["cases"][0]["actual"] = actual
             self.assertFalse(accepted(ctx, stale))
         del stale["cases"][0]["actual"]
@@ -168,6 +182,31 @@ class TrajectoryJudgeTests(unittest.TestCase):
         self.assertEqual(inputs["remaining_retries"], 0)
         self.assertFalse(any(e["action"] == "failure" for e in ctx.history))
         self.assertEqual(ctx.runtime.mock_calls, [])
+
+    def test_audit_probe_is_bound_to_active_handoffs_public_slots_and_one_turn(self):
+        inputs = dict(
+            available_stages=["verifier", "solutions", "refinement"], acceptance=dict(passed=False),
+            task_instruction=dict(success_criteria={"verify": {}}, invocation=dict(
+                argv=["tool", dict(input_file="source", variable=False, replaceable=False)])),
+            submissions=[dict(solution_id="kept", effective_label=PASS),
+                         dict(solution_id="removed", effective_label=None),
+                         dict(solution_id="missing", effective_label=FAIL, precheck={"kind": "missing"})],
+            trajectory=[dict(seq=1)], initial_verifier=dict(checks={"verify": {}}),
+        )
+        schema = response_schema("judge", inputs)
+        probe = dict(solution_id="kept", criterion_id="verify", case={}, fixtures={})
+        request = dict(run=[probe])
+        wire, _ = prepare(schema, "Audit")
+        encoded = encode(request, schema)
+        validate(wire, encoded)
+        self.assertEqual(decode(encoded, schema), request)
+        for change in (dict(solution_id="removed"), dict(solution_id="missing"), dict(criterion_id="unknown"),
+                       dict(case=dict(args=dict(source=dict(fixture="replacement")))), dict(script="other")):
+            with self.subTest(change=change), self.assertRaises(InvalidResponse):
+                validate(schema, dict(run=[dict(probe, **change)]))
+        final = response_schema("judge", dict(inputs, experiments=[{}]))
+        with self.assertRaises(InvalidResponse):
+            validate(final, request)
 
     def test_precheck_fail_requires_the_record_and_no_business_scores(self):
         from terminaltaskgenesis.agents.initial_verifier.runner import precheck

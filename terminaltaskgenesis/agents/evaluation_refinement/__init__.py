@@ -6,10 +6,11 @@ import shutil
 import subprocess
 
 from ...harness.core import FAIL, InfrastructureError, Problem, Suite, save
+from ...harness.task import passing_original
 from ...protocols.schemas import InvalidResponse, WORKSPACE
 from ..sol_agent import has_negative
 from ..sol_agent.evidence import experiment
-from ..trajectory_judge import accepted
+from ..trajectory_judge import complete_evaluation
 from .evaluation import apply_patch, discrepancy, evaluate, published, recompare, submissions
 from .prompts import REPAIR, REVIEW
 from .schema import LABEL_BY_OUTCOME, pair
@@ -64,11 +65,21 @@ def pending(ctx, cases, current, known, writable):
     return issues
 
 
+def request(ctx, phase, **inputs):
+    prompt = REVIEW if phase == "review" else REPAIR
+    reply = ctx.ask("refinement", prompt, phase=phase, **inputs)
+    if "blocker" in reply:
+        ctx.event("refinement_blocker", **reply["blocker"])
+        # Only the trajectory judge can attribute this issue to an upstream agent.
+        raise Problem("refinement", reply["blocker"]["issue"])
+    return reply
+
+
 def review(ctx, cases, labels, current, issues, version):
     data = evidence(ctx, cases, labels, current, issues)
     disputed = {pair(e): e for e in issues}
     for remaining in range(2, -1, -1):
-        reply = ctx.ask("refinement", REVIEW, phase="review", errors=issues, remaining=remaining, **data)
+        reply = request(ctx, "review", errors=issues, remaining=remaining, **data)
         if "decisions" in reply:
             return reply["decisions"]
         for cmd in reply["run"]:
@@ -77,7 +88,6 @@ def review(ctx, cases, labels, current, issues, version):
             if ctx.attempt:
                 scope = f"attempt-{ctx.attempt}/{scope}"
             obs = experiment(ctx, ctx.image, cases[name].artifacts, scope, len(ctx.refinement_probes) + 1, key, cmd)
-            obs["id"] = f"{scope}/{obs['id']}"
             item = dict(solution_id=name, observation=obs)
             ctx.refinement_probes.append(item)
             data["experiments"].append(item)
@@ -119,7 +129,8 @@ def repairs(ctx, current, labels, known, directed, history, writable):
         if key in groups:
             groups[key]["confirmed"].append(dict(
                 solution_id=name, expected=labels[name][key], reason=decision["reason"],
-                evidence_ids=decision["evidence_ids"], observations=decision["observations"],
+                evidence_ids=decision["evidence_ids"], diagnosis=decision["diagnosis"],
+                observations=decision["observations"],
             ))
     if history:
         previous = history[-1]
@@ -134,7 +145,7 @@ def repair(ctx, cases, labels, current, groups, remaining):
                for row in group["problems"] + group["confirmed"] if row["solution_id"]}
     issues = [dict(solution_id=n, criterion_id=k) for n, k in sorted(related)]
     data = evidence(ctx, cases, labels, current, issues)
-    return ctx.ask("refinement", REPAIR, phase="repair", requests=groups, remaining=remaining, **data)["checks"]
+    return request(ctx, "repair", requests=groups, remaining=remaining, **data)["checks"]
 
 
 class EvaluationRefinement:
@@ -245,15 +256,16 @@ class EvaluationRefinement:
                               old_label=change["new_label"], new_label=labels[name][key])
         result = dict(current, rounds=len(history), mapping={n: c.name for n, c in cases.items()},
                       label_updates=updates)
-        result["accepted"] = interrupted is None and accepted(ctx, result)
-        result["status"] = "complete" if result["accepted"] else "failed"
+        complete = interrupted is None and complete_evaluation(ctx, result)
+        result["accepted"] = complete and passing_original(ctx, result) is not None
+        result["status"] = "complete" if complete else "failed"
         summary = {k: result[k] for k in ("status", "accepted", "version", "rounds")}
         save(ctx.folder / "evaluation.json", result)
         save(path, dict(summary, history=history, experiments=ctx.refinement_probes))
         if interrupted:
             interrupted.evaluation = result
             raise interrupted
-        if not result["accepted"]:
+        if not complete:
             target = "solutions" if not ctx.valid_solutions or not has_negative(ctx) else "verifier"
             ctx.event("refinement_failed", **summary, errors=result["errors"], target=target)
             if target == "solutions":

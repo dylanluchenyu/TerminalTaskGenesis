@@ -70,6 +70,8 @@ def review_decisions(errors):
         dict(solution_id=e["solution_id"], criterion_id=e["criterion_id"],
              outcome="reproduced" if e["expected"] == FAIL else "not_reproduced",
              reason=f"Compare the observed {e['criterion_id']} with the public requirement",
+             diagnosis=dict(issue=f"Check misclassified {e['criterion_id']}",
+                            correction="Compute the public condition from the actual input."),
              evidence_ids=[e["evidence_ids"][0]])
         for e in errors
     ])
@@ -1595,6 +1597,8 @@ cmp -s out/colors private""",
                 key = dict(solution_id=error["solution_id"], criterion_id="count")
                 return dict(
                     decisions=[dict(**key, outcome="reproduced", reason="Four reported for three input records",
+                                    diagnosis=dict(issue="Judge ignored the extra record.",
+                                                   correction="Compare the counts."),
                                     evidence_ids=error["evidence_ids"])],
                 )
             return data

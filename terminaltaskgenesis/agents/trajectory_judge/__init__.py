@@ -1,11 +1,15 @@
-"""Review the active handoff and its recorded history without executing any task code."""
+"""Audit the active task. Only the harness may execute an authorized diagnostic probe."""
 
-from ...harness.core import FAIL, PASS, STAGES, Run, save
+import subprocess
+
+from ...harness.core import FAIL, PASS, STAGES, TRACE_FILES, InfrastructureError, Run, save
+from ...harness.task import passing_original
+from ..sol_agent.evidence import experiment
 from .prompts import REVIEW
 
 
-def accepted(ctx, evaluation):
-    """Run once on the final active matrix. Disagreement is an observation, not a gate."""
+def complete_evaluation(ctx, evaluation):
+    """Check the scoring matrix separately from the availability of a passing Oracle."""
     from ..evaluation_refinement.evaluation import complete_labels, overall
 
     if not evaluation["complete"] or not ctx.valid_solutions or not any(c.status == FAIL for c in ctx.candidates):
@@ -30,6 +34,11 @@ def accepted(ctx, evaluation):
         and set(mapping.values()) == cases.keys()
         and all(complete(row) for row in rows)
     )
+
+
+def accepted(ctx, evaluation):
+    """Recheck the active matrix even for checkpoints written under older gates."""
+    return complete_evaluation(ctx, evaluation) and passing_original(ctx, evaluation) is not None
 
 
 def records(events):
@@ -119,22 +128,55 @@ def collection(ctx):
     return rows
 
 
+def audit(ctx, inputs):
+    """One audit, with at most one private probe round. Persist only the decision."""
+    files = []
+    token = TRACE_FILES.set(files)
+    probing = False
+    try:
+        reply = ctx.ask("judge", REVIEW, **inputs)
+        if "run" not in reply:
+            return reply
+        probing = True
+        cases = {case.name: case for case in ctx.candidates}
+        observations = []
+        for index, cmd in enumerate(reply["run"], 1):
+            case = cases[cmd["solution_id"]]
+            observation = experiment(ctx, ctx.image, case.artifacts, "audit", index,
+                                     cmd["criterion_id"], cmd, silent=True)
+            observations.append(dict(solution_id=case.name, observation=observation))
+        return ctx.ask("judge", REVIEW, **inputs, experiments=observations)
+    except (InfrastructureError, subprocess.TimeoutExpired):
+        if not probing:
+            raise
+        raise InfrastructureError("Private audit interrupted. Retry the audit from the recorded evidence.") from None
+    finally:
+        TRACE_FILES.reset(token)
+        if probing:
+            for path in files:
+                path.unlink(missing_ok=True)
+
+
 class TrajectoryJudge:
     def run(self, ctx: Run, evaluation: dict | None) -> dict:
         events = ctx.history[ctx.task_start:]
         failure = next((e for e in reversed(events) if e["attempt"] == ctx.attempt
                         and e["action"] == "failure"), None)
         last = failure["stage"] if failure else "refinement"
-        passed = failure is None and evaluation is not None and evaluation["accepted"]
-        if not passed and failure is None:
-            raise ValueError("Review requires a completed evaluation or a recorded blocking failure")
+        if failure is None and (evaluation is None or not accepted(ctx, evaluation)):
+            if evaluation is None or not complete_evaluation(ctx, evaluation):
+                raise ValueError("Review requires a completed evaluation or a recorded blocking failure")
+            failure = dict(stage=last, kind="no_passing_original",
+                           reason="No eligible original passed every final verifier check.")
+            evaluation = dict(evaluation, accepted=False)
+        passed = failure is None
         reached = list(STAGES[:STAGES.index(last) + 1])
         plan = ctx.proposed_plan if last == "planning" else ctx.plan
         trajectory, versions = records(events)
         ctx.stage = "judge"
         ctx.event("start", passed=passed, remaining_retries=ctx.remaining_retries)
-        review = ctx.ask(
-            "judge", REVIEW, topic=ctx.topic, idea=ctx.idea,
+        inputs = dict(
+            topic=ctx.topic, idea=ctx.idea,
             task_instruction=plan.get("task_instruction", {}) if "planning" in reached else {},
             workspace=ctx.workspace if "environment" in reached else {},
             initial_verifier=ctx.initial.files if ctx.initial and "verifier" in reached else None,
@@ -145,6 +187,7 @@ class TrajectoryJudge:
             trajectory=trajectory, available_stages=reached, remaining_retries=ctx.remaining_retries,
             acceptance=dict(passed=passed, stage=last, failure=failure),
         )
+        review = audit(ctx, inputs)
         save(ctx.folder / "review.json", review)
         ctx.event("review", **review)
         return review

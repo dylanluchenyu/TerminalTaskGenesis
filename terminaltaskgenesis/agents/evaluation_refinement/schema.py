@@ -41,7 +41,7 @@ PROBLEM = optional(obj(
 GROUP = optional(obj(
     problems=arr(PROBLEM, minItems=1),
     confirmed=arr(obj(solution_id=TEXT, expected=LABEL, reason=TEXT, evidence_ids=CITATIONS,
-                      observations=arr(OBSERVED))),
+                      diagnosis=REPAIR, observations=arr(OBSERVED))),
     rejection=obj(candidate=RECORD, errors=arr(PROBLEM, minItems=1)),
 ), "rejection")
 INPUT = {"anyOf": [
@@ -54,13 +54,25 @@ def pair(item):
     return item["solution_id"], item["criterion_id"]
 
 
+def blocker(rows):
+    """An upstream blocker needs observed evidence for the affected criterion."""
+    refs = {}
+    for key, items in rows:
+        refs.setdefault(key, set()).update(items)
+    options = [obj(criterion_id=choice([key]), issue=TEXT, impact=TEXT,
+                   evidence_ids=arr(choice(sorted(ids)), minItems=1)) for key, ids in refs.items() if ids]
+    return [obj(blocker={"anyOf": options})] if options else []
+
+
 def replies(inputs, defs):
     ids = inputs["task_instruction"]["success_criteria"]
     if inputs["phase"] == "repair":
         keys = inputs["requests"].keys()
         if not keys or not keys <= ids.keys():
             raise ValueError("Repair requires authorized public criterion IDs")
-        return [obj(**verifier_fields(inputs, defs, ids=keys)), ambiguities(ids)]
+        observed = ((key, row["evidence_ids"]) for key, req in inputs["requests"].items()
+                    for row in req.get("confirmed", ()))
+        return [obj(**verifier_fields(inputs, defs, ids=keys)), *blocker(observed), ambiguities(ids)]
     if inputs["phase"] != "review" or not inputs["errors"]:
         raise ValueError("Expected review of a nonempty set of disputes")
     decisions, probes, example = [], [], []
@@ -71,15 +83,18 @@ def replies(inputs, defs):
         target = dict(solution_id=choice([name]), criterion_id=choice([key]))
         refs = error["evidence_ids"]
         decisions.append(obj(**target, outcome=choice(LABEL_BY_OUTCOME), reason=TEXT,
-                             evidence_ids=arr(choice(refs), minItems=1)))
+                             evidence_ids=arr(choice(refs), minItems=1), diagnosis=REPAIR))
         probes.append(probe_schema(inputs["task_instruction"], **target))
         example.append(dict(solution_id=name, criterion_id=key, outcome="not_reproduced",
-                            reason="The observed behavior is permitted.", evidence_ids=refs[:1]))
+                            reason="The observed behavior is permitted.", evidence_ids=refs[:1],
+                            diagnosis=dict(issue="The check excludes an allowed result.",
+                                           correction="Accept the documented alternatives.")))
     findings = arr({"anyOf": decisions}, minItems=len(decisions), maxItems=len(decisions), examples=[example])
     options = [obj(decisions=findings)]
     if inputs.get("remaining"):
         options.append(obj(run=arr({"anyOf": probes}, minItems=1, maxItems=len(probes))))
-    return [*options, ambiguities(ids)]
+    observed = ((e["criterion_id"], e["evidence_ids"]) for e in inputs["errors"])
+    return [*options, *blocker(observed), ambiguities(ids)]
 
 
 def check_reply(inputs, reply):

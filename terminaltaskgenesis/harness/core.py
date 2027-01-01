@@ -337,8 +337,9 @@ class Run:
             if diagnostic and not isinstance(inputs.get("feedback"), dict):
                 inputs["feedback"] = diagnostic["feedback"]
         validate_inputs(role, inputs)
-        trace = EVENT_CONTEXT.get() or (role in ("refinement", "judge") and self.folder.is_dir())
-        seq = self.event("request", role=role, inputs=sorted(inputs))
+        private = role == "judge" and "experiments" in inputs
+        trace = not private and (EVENT_CONTEXT.get() or (role in ("refinement", "judge") and self.folder.is_dir()))
+        seq = None if private else self.event("request", role=role, inputs=sorted(inputs))
         if trace:
             save(trace_path(self.folder / f"request-{seq}.json"), inputs)
         verifier = role in ("verifier", "verifier_repair")
@@ -357,7 +358,7 @@ class Run:
         structured = getattr(self.model, "structured", False) is True
         kwargs = {}
         if structured:
-            if raw_path is None and self.folder.is_dir():
+            if raw_path is None and not private and self.folder.is_dir():
                 raw_path = trace_path(self.folder / f"response-{seq}.json")
             kwargs = dict(contract=contract, raw_path=raw_path)
         else:
@@ -377,6 +378,10 @@ class Run:
             elif role == "refinement":
                 from ..agents.evaluation_refinement.schema import check_reply as check_refinement
                 check_refinement(inputs, result)
+            elif role == "judge" and "run" in result:
+                from ..agents.sol_agent.schema import check_probe
+                for index, cmd in enumerate(result["run"]):
+                    check_probe(inputs["task_instruction"], cmd, result, index)
         except InvalidResponse as exc:
             rejected = exc.value
             if raw_path is not None and not structured:
@@ -386,14 +391,16 @@ class Run:
                 self.proposed_plan = rejected
                 if self.folder.is_dir():
                     save(self.folder / "plan.json", rejected)
-            self.reject(role, rejected, exc.feedback)
+            if not private:
+                self.reject(role, rejected, exc.feedback)
             if role in CORRECTABLE and "correction" not in inputs:
                 return self.ask(role, base_prompt, **inputs, correction=dict(previous=rejected, error=exc.feedback))
             reason = f"{role} protocol violation at {exc}"
             raise InvalidResponse(reason, rejected, exc.feedback) from exc
         if trace:
             save(trace_path(self.folder / f"answer-{seq}.json"), result)
-        self.event("response", role=role, fields=sorted(result), request_id=seq)
+        if not private:
+            self.event("response", role=role, fields=sorted(result), request_id=seq)
         if "needs_research" in result:
             feedback = result["needs_research"]
             raise Problem("research", feedback["issue"], feedback=feedback)

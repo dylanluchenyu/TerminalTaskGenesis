@@ -119,19 +119,21 @@ Score → Compare by criterion → Review new disputes → Update labels
   └── Accept or revert each change ← Test repairs ← Group by criterion
 ```
 
-With no disputes, errors or requested repairs, refinement skips model calls. Each disputed submission–criterion pair gets at most one completed review per collection. The reviewer checks both the observed behavior and the public requirement. The harness maps a confirmed violation to FAIL and a completed review without proof of violation to PASS.
+With no disputes, errors or requested repairs, refinement skips model calls. Each disputed submission–criterion pair gets at most one completed review per collection. The reviewer traces the actual inputs and outputs to the expected result, diagnoses the cause and suggests a correction. It can request up to two rounds of recorded experiments. The harness maps a confirmed violation to FAIL and a completed review without proof of violation to PASS.
 
-If a mismatch or checker error remains, [repair](terminaltaskgenesis/agents/evaluation_refinement/evaluation.py) can change only the authorized criterion's cases, fixtures and check. A change must run on all applicable submissions, fix the targeted errors and preserve previously confirmed failures. After at most five rounds, the harness grades with the last valid verifier and records remaining disagreements.
+The harness groups diagnoses and evidence by criterion. If a mismatch or checker error remains, [repair](terminaltaskgenesis/agents/evaluation_refinement/evaluation.py) can change only the authorized criterion's cases, fixtures and check. A change must run on all applicable submissions, fix the targeted errors and preserve previously confirmed failures. After at most five rounds, the harness grades with the last valid verifier and records remaining disagreements.
 
 ### 7. Trajectory Judge
 
 ```text
-Recorded evidence → Read-only audit ┬─ PASS     → Freeze and export
+Recorded evidence → In-order audit  ┬─ PASS     → Freeze and export
                                     ├─ RETRY    → Return to the responsible stage
                                     └─ RESEARCH → Retire the blocked idea
 ```
 
-Once mandatory checks pass, the judge defaults to PASS. A retry requires evidence of a serious unresolved task contradiction, environment violation, execution integrity problem, invalid evaluation or invalid refinement. Feedback respects the target stage’s access limits. A blocker with no clear cause can trigger a fresh search.
+Export requires an eligible original that passes every final check. Only such an original can serve as Oracle. If none passes, the judge must attribute the blocker or return RESEARCH.
+
+The judge audits stages in order and stops at the first proven serious task contradiction, environment violation, execution integrity problem, invalid evaluation or invalid refinement. One private experiment round can clarify a specific concern. The decision cites existing events and sends scoped feedback to the stage that introduced the defect. Ordinary disagreements alone do not block export.
 
 The pipeline allows up to three rollbacks per task. Planning can return an infeasible idea to Research. Refinement can return incomplete checks to Stage 4 or an insufficient collection to Stage 5. These direct returns share the same budget.
 

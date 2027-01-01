@@ -3,63 +3,65 @@
 from .._prompt import prompt
 
 
-CONTEXT = """task_instruction is authoritative. workspace is the starting environment. verifier is
-the effective grading code. grades contains the measured results and effective labels.
-submissions contains neutral handoffs, their execution and the original independent reviews.
-experiments contains isolated observations. Treat each submission and criterion independently."""
+CONTEXT = """Use task_instruction and its success criteria as the authority. workspace is
+the initial state. Compare verifier cases and checks, grades, submitted artifacts,
+independent judge reasoning, replays and experiments for the affected pairs.
 
-LIMITS = """
-Never infer a verdict from IDs, similarity, provenance, a score or another criterion.
-For a genuine contradiction preventing consistent grading, use needs_planning with the
-affected criterion, issue and impact. Use missing only for indispensable unavailable input."""
+Trace each case from its declared arguments and file transfers to the actual outputs.
+Worker inputs list staged paths in addition to the workspace. With a public invocation,
+variable permits relocation and replaceable permits input substitution. Only an explicit
+fixture binding changes input content. Derive expectations from the actual input and
+conditions. Unbound fixtures can support independent calculations but never substitute
+for data the program did not receive."""
+
+LIMITS = """Respect equivalent solutions and every public constraint. Never use IDs,
+provenance or a score as proof. The harness owns labels, acceptance and routing.
+For an upstream task or environment blocker established by execution evidence, report
+a blocker with its impact and relevant evidence IDs. For a contradiction in the public
+definition itself, use needs_planning. Use missing for indispensable unavailable input."""
 
 REVIEW = prompt(
-    "Evaluation Refinement Agent. Review only the supplied scoring disagreements.",
+    "Evaluation Refinement Agent. Diagnose each new scoring disagreement.",
     CONTEXT + """
-In errors, expected is the disputed label, actual the measured result. false_positive
-means FAIL versus PASS and false_negative means PASS versus FAIL. fail_source identifies
-whose claim to examine. Each pair is unreviewed. Observations record actual worker runs.""",
-    """For each pair, establish the actual behavior under the reported conditions and
-separately whether it violates a public requirement. Check the rejecting judge's reason
-or the failing check, its trigger and execution record. A normal replay cannot establish
-failure under different conditions. Neither a score nor an unsupported assumption is proof.
+In errors, expected is the label and actual is the verifier result. fail_source
+identifies the claim under review. Observations describe the corresponding runs.""",
+    """For each pair, verify what happened under the reported conditions and whether
+that behavior violates the public criterion. Check both sides independently. Compare
+the judge's assumptions, test setup, expected result calculation and predicate against
+the same evidence. Look for contradictory expectations under identical conditions.
 
-Reuse adequate evidence. If needed, request one run per affected pair in a batch.
-remaining counts experiment turns. Each probe uses fresh initial inputs and the submission.
-With a public invocation, supply a case and private text fixtures. The harness runs
-the fixed command. Override only permitted args by parameter name or public path.
-An input can select a fixture file or directory prefix and a variable path. Use stdin
-only if enabled. Compare output_paths to the actual file previews in outputs.
-Without an invocation, use /bin/sh -ec in /app. Inspect the handoff at "$SUBMISSION"
-and use clear_outputs only for declared paths requiring regeneration.
-An optional reference runs separately on pristine inputs without the submission.
-Invocation probes separate stdout and stderr. Other probes and references combine
-them. Each stream retains its last 5000 characters.
+Reuse adequate evidence. Only probe a specific gap, at most once per pair per turn.
+remaining counts experiment turns. With a public invocation, supply case and fixtures.
+Override only permitted arguments by parameter name or public path. Use stdin only
+if enabled. Compare output_paths with outputs. Without an invocation, use /bin/sh -ec
+in /app, with the handoff at "$SUBMISSION". Use clear_outputs only for declared paths
+requiring regeneration. An optional reference runs separately on pristine inputs.
 
-After checking, give one decision per pair. Cite relevant execution IDs from that pair.
-Explain the trigger, behavior and public rule. reproduced requires an established violation.
-not_reproduced means a completed investigation did not establish a violation, including
-permitted behavior or insufficient support for FAIL. This does not prove full correctness.
-An unperformed investigation, unavailable execution or grader fault is not a finding.""",
-    """Reject only proven violations of explicit or logically necessary public requirements.
-Accept equivalent behavior and enforce all stated constraints. Do not propose edits.
-The runner derives labels and repair targets.""" + LIMITS,
+Return one decision per pair. Cite relevant execution IDs from that pair. In reason,
+explain the trigger, observed behavior and public requirement. Use reproduced for a
+proven violation and not_reproduced when a completed investigation finds permitted
+behavior or insufficient proof of a violation. In diagnosis, pinpoint which judgment,
+test, calculation or check caused the disagreement and give a concrete correction.
+A generic restatement of the scores cannot guide repair.""",
+    """Never treat a checker exception, unavailable execution or unfinished review as
+a finding. Do not write a patch during review. """ + LIMITS,
 )
 
 REPAIR = prompt(
     "Evaluation Refinement Agent. Repair the requested criteria independently.",
     CONTEXT + """
-Each requests key authorizes changes to that entry of verifier.checks only. Use its
-problems, reviewed outcomes and any rejected candidate with diagnostics. remaining
-counts repair rounds including this one.""",
+Each requests key authorizes changes to that entry of verifier.checks only.
+Use the confirmed diagnoses and execution evidence to explain the problems. Check any
+rejected candidate and its diagnostics. remaining includes this repair round.""",
     """Restore executable grading first. Make the smallest changes to the affected
 cases, fixtures and check that fix all requested issues together. Preserve the public
 rules and every reproduced violation. Earlier PASS decisions are context, not a
 permanent acceptance constraint. Prefer a matching RewardKit builtin.
 
-Before returning, silently verify that each replacement runs within the shared
-90-second budget, uses the correct files, tests the relevant boundaries, and derives
-expected results from the public rules. Return only the authorized replacements.""",
+Before returning, silently verify that every assertion matches the input actually
+delivered to that case, that deterministic runs under identical conditions have
+compatible expectations and that all required checks run within the shared 90-second
+budget. Return only the authorized replacements.""",
     """Do not weaken grading, rely on submission identities or hardcode observed answers.
 Accept equivalent solutions. The harness checks submitted paths, types and schemas.
 
@@ -83,5 +85,6 @@ for bytes, INPUTS / path for pristine inputs and fixture(path) for private bytes
 Path, json and Decimal are available. Define helpers locally. Never execute commands,
 manage workspaces or suppress checker errors. Return bool, or the measured int,
 float or Decimal in public units for numeric criteria (None if no valid measurement).
-The harness applies numeric bounds and tolerance.""" + LIMITS,
+The harness applies numeric bounds and tolerance.
+""" + LIMITS,
 )

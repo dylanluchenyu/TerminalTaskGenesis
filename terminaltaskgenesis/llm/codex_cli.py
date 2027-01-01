@@ -245,7 +245,7 @@ class CodexCLI:
                         continue
                     # The exact wire input and schema already live beside the call metadata.
                     checkpoint = folder / "checkpoint.json"
-                    save(checkpoint, dict(contract=contract))
+                    save(trace_path(checkpoint), dict(contract=contract))
                     raise InfrastructureError(f"Codex CLI timed out three times. Resume from {checkpoint}") from exc
                 except Exception as exc:
                     meta["error"] = clean(exc)

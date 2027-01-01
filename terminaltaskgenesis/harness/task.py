@@ -9,6 +9,15 @@ from .core import PASS, digest, require
 AGENT_TIMEOUT = 600
 
 
+def passing_original(ctx, evaluation):
+    """Use the same eligibility and complete final scores for the gate and Oracle."""
+    from ..agents.evaluation_refinement.evaluation import overall
+
+    passed = {evaluation["mapping"][row["solution_id"]] for row in evaluation["cases"]
+              if row["actual_label"] == PASS and overall(row["actual"], ctx.criteria) == PASS}
+    return next((case for case in ctx.valid_solutions if case.name in passed), None)
+
+
 def freeze(ctx, evaluation):
     from harbor.models.task.config import TaskConfig
 
@@ -23,9 +32,8 @@ def freeze(ctx, evaluation):
         failure = precheck(solution.artifacts, ctx.deliverables)
         require(not failure, "solutions", f"{solution.name} failed handoff checks: {failure}")
     require(evaluation["accepted"], "refinement", "Incomplete evaluation for export")
-    passed = {evaluation["mapping"][row["solution_id"]] for row in evaluation["cases"]
-              if row["actual_label"] == PASS and row["actual"]}
-    reference = next((case for case in eligible if case.name in passed), eligible[0])
+    reference = passing_original(ctx, evaluation)
+    require(reference is not None, "judge", "No eligible original passed the final verifier")
     root = ctx.folder / "frozen"
     root.mkdir()
     shutil.copytree(ctx.environment, root / "environment")
@@ -115,4 +123,4 @@ def freeze(ctx, evaluation):
     (root / "README.md").write_text("\n".join(lines) + "\n")
     ctx.frozen = root
     ctx.fingerprint = digest(root)
-    ctx.event("freeze", reference=reference.name, verifier_passed=reference.name in passed, files=ctx.fingerprint)
+    ctx.event("freeze", reference=reference.name, verifier_passed=True, files=ctx.fingerprint)

@@ -2,7 +2,7 @@
 
 from ...harness.invocation import case_schema, resolve_case
 from ...protocols.schemas import (
-    BOOL, INT, POSITIVE, PUBLIC, S, TEXT, InvalidResponse, arr, choice, contract, obj, optional,
+    BOOL, FILES, INT, POSITIVE, PUBLIC, RECORD, S, TEXT, InvalidResponse, arr, choice, contract, obj, optional,
 )
 
 SCRIPT = {**TEXT, "not": {"pattern": r"\u0000"}}
@@ -16,8 +16,8 @@ PROBE_FIELDS = dict(id=TEXT, rule=TEXT, script=SCRIPT, reference_script=SCRIPT, 
 PROBE = {"anyOf": [
     optional(obj(**PROBE_FIELDS, probe=OBSERVATION), "reference", "reference_script"),
     optional(obj(**PROBE_FIELDS, probe=obj(exit_code=INT, stdout=S, stderr=S),
-                 output_paths=dict(type="object", additionalProperties=TEXT), outputs=INVENTORY),
-             "reference", "reference_script"),
+                 case=RECORD, fixtures=FILES, output_paths=dict(type="object", additionalProperties=TEXT), outputs=INVENTORY),
+             "case", "fixtures", "reference", "reference_script"),
 ]}
 REVIEW = dict(**PUBLIC, script=SCRIPT, exit_code=INT, output=S, artifacts=INVENTORY,
               replay=REPLAY, remaining=dict(INT, minimum=0), experiments=arr(PROBE))

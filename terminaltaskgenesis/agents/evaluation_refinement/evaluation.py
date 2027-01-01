@@ -174,8 +174,18 @@ def apply_patch(ctx, version, cases, labels, current, checks, groups, log):
         required = {p["solution_id"] for p in group["problems"]
                     if p["error_type"] in ("false_positive", "false_negative")}
         required.update(c["solution_id"] for c in group["confirmed"] if c["expected"] == FAIL)
-        return [e for e in report["errors"] if e["criterion_id"] == key and
-                (e["error_type"] in ("checker_error", "contract_error") or e["solution_id"] in required)]
+        failures = {r["solution_id"]: r["failures"][key]["reason"] for r in report["cases"]
+                    if key in r.get("failures", {})}
+        faults = []
+        for error in report["errors"]:
+            if error["criterion_id"] != key:
+                continue
+            if error["error_type"] in ("checker_error", "contract_error"):
+                faults.append(error)
+            elif error["solution_id"] in required:
+                reason = failures.get(error["solution_id"])
+                faults.append(dict(error, detail=reason) if reason else error)
+        return faults
 
     for index, (key, check) in enumerate(checks.items(), 1):
         save(folder / f"candidate-{index}.json", {"checks": {key: check}})

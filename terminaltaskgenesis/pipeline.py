@@ -192,7 +192,7 @@ class Pipeline:
                         evidence_seq=failure["evidence_seq"] if failure else [])
         # Only the validated feedback crosses the audit boundary. Solution workers stay blind.
         target = finding["target"]
-        scope = {"criterion_ids": finding["criterion_ids"]} if target == "refinement" else {}
+        scope = {"criterion_ids": finding["criterion_ids"]} if "criterion_ids" in finding else {}
         return dict(decision="retry", target=target, review=review, **scope,
                     reason=failure["reason"] if failure else finding["root_cause"],
                     evidence_seq=finding["evidence_ids"],

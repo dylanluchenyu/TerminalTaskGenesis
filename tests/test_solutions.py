@@ -308,6 +308,46 @@ class SolutionTests(unittest.TestCase):
         self.assertEqual(case.expected, {"relation": PASS, "behavior": PASS})
         self.assertEqual(len(case.judge_results), 3)
 
+    def test_audit_probes_keep_shell_and_public_invocation_results_in_memory_only(self):
+        from terminaltaskgenesis.agents.sol_agent.evidence import experiment
+        from terminaltaskgenesis.agents.sol_agent.schema import PROBE
+        from terminaltaskgenesis.harness.core import digest
+        from terminaltaskgenesis.protocols.schemas import validate
+
+        ctx = self.ctx
+        task = ctx.plan["task_instruction"]
+        task["deliverables"]["tool"] = dict(type="file", description="Copy the supplied input")
+        self.author.solve += "\necho 'cat \"$1\" > \"$2\"' > tool"
+        case, = originals(ctx, 1)
+        ctx.stage = "judge"
+        history, files = list(ctx.history), digest(ctx.root)
+        shell = dict(script="cat out/colors", reference="sort -u in/queue")
+        obs = experiment(ctx, ctx.image, case.artifacts, "audit", 1, "colors", shell, silent=True)
+        self.assertEqual(obs["probe"], dict(exit_code=0, output="blue\nred\n"))
+        self.assertEqual(obs["probe"], obs["reference"])
+
+        task["runtime_outputs"] = {"copy": dict(type="file", producer="tool", description="Input copy")}
+        task["invocation"] = {"argv": ["sh", {"deliverable": "tool"},
+                                       {"input_file": "in/queue", "replaceable": True},
+                                       {"output_file": "copy", "variable": True}]}
+        request = dict(case=dict(args={"in/queue": dict(fixture="alt"), "copy": "trial"}),
+                       fixtures={"alt": "private"}, reference="cat in/queue")
+        obs = experiment(ctx, ctx.image, case.artifacts, "audit", 2, "count", request, silent=True)
+        validate(PROBE, obs)
+        self.assertEqual(obs["outputs"]["trial"]["preview"], "private")
+        self.assertEqual(obs["reference"]["output"], self.author.files["in/queue"])
+        self.assertEqual(ctx.history, history)
+        self.assertEqual(digest(ctx.root), files)
+
+        ctx.stage = "refinement"
+        regular = experiment(ctx, ctx.image, case.artifacts, "v1/selected", 2, "count", request)
+        self.assertEqual(regular["id"], "v1/selected/probe-2")
+        self.assertEqual(dict(obs, id=regular["id"]), regular)
+        self.assertEqual([e["action"] for e in ctx.history[len(history):]],
+                         ["command", "result", "command", "result", "experiment"])
+        for key in ("case", "fixtures", "id", "outputs"):
+            self.assertEqual(ctx.history[-1][key], regular[key])
+
     def test_archived_panel_rejects_incomplete_seats_and_unissued_evidence(self):
         self.empty = True
         SolutionAgents().run(self.ctx)

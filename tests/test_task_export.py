@@ -197,7 +197,7 @@ class TaskExportTests(unittest.TestCase):
 
     def test_oracle_uses_effective_scores_then_original_order(self):
         for scores, expected in [([False, True, True], "second"), ([True, True, False], "first"),
-                                 ([False, False, False], "first"), ([], None)]:
+                                 ([False, False, False], None), ([], None)]:
             with self.subTest(scores=scores), TemporaryDirectory() as tmp:
                 ctx = Run(Path(tmp), "Example", None, Mock())
                 ctx.environment = ctx.folder / "environment"
@@ -240,7 +240,7 @@ class TaskExportTests(unittest.TestCase):
                 if expected is None:
                     with self.assertRaises(Problem) as blocked:
                         freeze(ctx, evaluation)
-                    self.assertEqual(blocked.exception.target, "solutions")
+                    self.assertEqual(blocked.exception.target, "judge" if scores else "solutions")
                     self.assertFalse((ctx.folder / "frozen").exists())
                     continue
                 freeze(ctx, evaluation)

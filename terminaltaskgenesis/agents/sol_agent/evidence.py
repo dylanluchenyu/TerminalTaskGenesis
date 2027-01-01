@@ -65,32 +65,37 @@ def probe_command(case, fixtures):
     return "\n".join([*setup, command]), paths
 
 
-def experiment(ctx, image, artifacts: Path, label: str, index: int, key: str, request: dict) -> dict:
+def experiment(ctx, image, artifacts: Path, label: str, index: int, key: str, request: dict, *, silent=False) -> dict:
+    """Run an isolated probe. Silent audit results live only in the caller's context."""
     task = ctx.plan["task_instruction"]
     name = f"probe-{index}"
     scope = f"{label}/{name}/{key}"
-    record = dict(id=name, rule=key)
+    record = dict(id=f"{label}/{name}" if ctx.stage == "refinement" else name, rule=key)
     if "invocation" in task:
         case = resolve_case(task, request["case"], request["fixtures"])
         script, paths = probe_command(case, request["fixtures"])
+        if ctx.stage in ("refinement", "judge"):
+            record.update(case=request["case"], fixtures=request["fixtures"])
         with TemporaryDirectory() as tmp:
             capture = Path(tmp) / "outputs"
             result = runtime.execute(ctx, image, script, scope, experiment=artifacts, outputs=ctx.artifacts,
-                                     capture=capture, capture_outputs=list(paths.values()))
+                                     capture=capture, capture_outputs=list(paths.values()), silent=silent)
             record.update(probe=dict(exit_code=result.code, stdout=result.output, stderr=result.stderr),
                           output_paths=paths,
                           outputs=inventory(capture, artifact_attributes(capture), digest(capture)))
     else:
         script = request["script"]
         command = probe_setup(sorted(ctx.deliverables.keys() | task["runtime_outputs"].keys()))
-        result = runtime.execute(ctx, image, command + script, scope, experiment=artifacts, outputs=ctx.artifacts)
+        result = runtime.execute(ctx, image, command + script, scope, experiment=artifacts,
+                                 outputs=ctx.artifacts, silent=silent)
         record["probe"] = dict(exit_code=result.code, output=result.output)
     record["script"] = script
     if "reference" in request:
         reference = request["reference"]
-        result = runtime.execute(ctx, image, reference, f"{scope}/reference")
+        result = runtime.execute(ctx, image, reference, f"{scope}/reference", silent=silent)
         record.update(reference_script=reference, reference=dict(exit_code=result.code, output=result.output))
-    ctx.event("experiment", scope=label, **record)
+    if not silent:
+        ctx.event("experiment", scope=label, **record)
     return record
 
 
